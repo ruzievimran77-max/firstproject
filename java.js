@@ -115,6 +115,7 @@ function repairMojibake(text) {
 function inferPartCategory(name, category) {
     const n = String(name || "").toLowerCase();
     if (/фильтр|фильт /.test(n)) return "Топливные фильтры";
+    if (/шланг|трубк/.test(n)) return "Шланги сцепления";
     if (/корпус масляного/.test(n)) return "Корпуса масляных фильтров";
     if (/поддон кпп|поддона кпп/.test(n)) return "Поддоны и прокладки АКПП";
     if (/катушка зажигания/.test(n)) return "Катушки зажигания";
@@ -810,9 +811,34 @@ function getVisibleProducts() {
     lastSearchMeta = { partialFallback: false, query };
 
     // First apply structured catalog filters
+    const categoryPartNames = {
+        pumps: ["Топливные насосы"],
+        fuelFilters: ["Топливные фильтры"],
+        sensors: ["Датчики кислорода"],
+        fuelLevelSensors: ["Датчики уровня топлива"],
+        hoses: ["Шланги сцепления", "Шланги и трубки"],
+        ignition: ["Свечные провода"],
+        ignitionCoils: ["Катушки зажигания"],
+        thermostats: ["Термостаты"],
+        lambda: ["Обманки лямбда-зонда"],
+        fuelCaps: ["Крышки топливного бака"],
+        fuelHeaters: ["Подогреватели топлива"],
+        heaterValves: ["Клапаны отопителя"],
+        oilPans: ["Поддоны и прокладки АКПП"],
+        chassis: ["Ходовая и ГРМ"],
+        accessories: ["Аксессуары и комплектующие", "Автоаксессуары и спецоборудование"]
+    };
+
     let filtered = products.filter(product => {
         if (favoritesOnly && !favorites.has(product.id)) return false;
-        if (activeCategory !== "all" && product.category !== activeCategory) return false;
+        if (activeCategory !== "all") {
+            const partNames = categoryPartNames[activeCategory];
+            if (partNames) {
+                if (!partNames.includes(product.partCategory)) return false;
+            } else if (product.category !== activeCategory) {
+                return false;
+            }
+        }
         if (partCategory !== "all" && product.partCategory !== partCategory) return false;
         if (brand !== "all" && product.brand !== brand) return false;
         if (originality !== "all" && product.isOriginal !== originality) return false;
@@ -1260,7 +1286,6 @@ function renderCompatibilitySection(product) {
             <p class="compat-note">Для данной позиции точный список совместимых автомобилей не подтверждён в базе. Не рекомендуется подбирать без сверки по VIN-коду или оригинальному каталогу.</p>
             <div class="compat-actions">
                 <a class="compat-vin-btn" href="https://wa.me/77087577834?text=${waText}" target="_blank" rel="noopener">Проверить по VIN в WhatsApp</a>
-                <button type="button" class="compat-edit-btn" data-admin-edit-product="${product.id}">Указать совместимость (Админ)</button>
             </div>
         </section>`;
     }
@@ -1330,9 +1355,6 @@ function renderProductPage(product) {
         <div class="product-page-topbar">
             <button class="product-back-button" type="button" data-back-catalog>
                 <span aria-hidden="true">←</span> Назад в каталог
-            </button>
-            <button class="product-admin-shortcut" type="button" data-admin-edit-product="${product.id}">
-                ✎ Редактировать карточку
             </button>
         </div>
         <nav class="product-breadcrumbs" aria-label="Навигационная цепочка">
@@ -1897,7 +1919,11 @@ async function loadCatalog() {
 }
 
 function observeProducts() {
-    document.querySelectorAll(".product").forEach(card => card.classList.add("is-visible"));
+    document.querySelectorAll(".product").forEach((card, index) => {
+        card.classList.remove("is-visible");
+        card.style.animationDelay = `${(index % 4) * 60}ms`;
+        requestAnimationFrame(() => card.classList.add("is-visible"));
+    });
 }
 
 // --- Reset Filters ---
@@ -2179,12 +2205,6 @@ document.getElementById("productPageContent").addEventListener("click", event =>
         return;
     }
 
-    const adminEditBtn = event.target.closest("[data-admin-edit-product]");
-    if (adminEditBtn) {
-        openAdminModal("edit", Number(adminEditBtn.dataset.adminEditProduct));
-        return;
-    }
-
     const minus = event.target.closest("[data-quantity-minus]");
     if (minus) {
         const output = document.getElementById("productQuantity");
@@ -2262,9 +2282,9 @@ document.getElementById("productPageContent").addEventListener("click", event =>
 });
 
 // Admin Modal Listeners
-document.getElementById("openAdminBtn").addEventListener("click", () => openAdminModal("edit"));
-document.getElementById("closeAdminModal").addEventListener("click", closeAdminModal);
-document.getElementById("adminOverlay").addEventListener("click", closeAdminModal);
+document.getElementById("openAdminBtn")?.addEventListener("click", () => openAdminModal("edit"));
+document.getElementById("closeAdminModal")?.addEventListener("click", closeAdminModal);
+document.getElementById("adminOverlay")?.addEventListener("click", closeAdminModal);
 
 document.querySelectorAll(".admin-tab").forEach(btn => {
     btn.addEventListener("click", () => {
@@ -2274,7 +2294,7 @@ document.querySelectorAll(".admin-tab").forEach(btn => {
     });
 });
 
-document.getElementById("adminModalBody").addEventListener("change", event => {
+document.getElementById("adminModalBody")?.addEventListener("change", event => {
     if (event.target.id === "adminProductSelect") {
         selectedAdminProductId = Number(event.target.value);
         renderAdminBody();
@@ -2299,7 +2319,7 @@ document.getElementById("adminModalBody").addEventListener("change", event => {
     }
 });
 
-document.getElementById("adminModalBody").addEventListener("input", event => {
+document.getElementById("adminModalBody")?.addEventListener("input", event => {
     if (event.target.id === "bulkSearchInput") {
         const pos = event.target.selectionStart;
         renderAdminBody();
@@ -2311,7 +2331,7 @@ document.getElementById("adminModalBody").addEventListener("input", event => {
     }
 });
 
-document.getElementById("adminModalBody").addEventListener("click", async event => {
+document.getElementById("adminModalBody")?.addEventListener("click", async event => {
     if (event.target.id === "adminAddCompatRow") {
         const container = document.getElementById("adminCompatRows");
         const idx = container.children.length;
@@ -2368,7 +2388,7 @@ document.getElementById("adminModalBody").addEventListener("click", async event 
     }
 });
 
-document.getElementById("adminModalBody").addEventListener("submit", event => {
+document.getElementById("adminModalBody")?.addEventListener("submit", event => {
     if (event.target.id === "adminEditForm") {
         event.preventDefault();
         const fd = new FormData(event.target);
@@ -2484,7 +2504,7 @@ document.addEventListener("keydown", event => {
         document.body.classList.remove("modal-open");
         return;
     }
-    if (document.getElementById("adminModal").classList.contains("open")) {
+    if (document.getElementById("adminModal")?.classList.contains("open")) {
         closeAdminModal();
         return;
     }
@@ -2511,13 +2531,6 @@ document.getElementById("cartItems").addEventListener("click", event => {
 document.getElementById("cartButton").addEventListener("click", openCart);
 document.getElementById("closeCart").addEventListener("click", closeCart);
 document.getElementById("cartOverlay").addEventListener("click", closeCart);
-document.getElementById("catalogButton").addEventListener("click", () => {
-    if (!document.getElementById("productPage").hidden) {
-        backToCatalog();
-        return;
-    }
-    document.getElementById("catalog").scrollIntoView({ behavior: "smooth" });
-});
 
 document.getElementById("logoLink").addEventListener("click", event => {
     event.preventDefault();
@@ -2587,6 +2600,26 @@ window.addEventListener("scroll", () => {
 }, { passive: true });
 
 backToTop.addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+
+const revealTargets = document.querySelectorAll(
+    ".vehicle-picker, .catalog-filters-panel, .section-heading, .advantages article, .service-grid article"
+);
+
+revealTargets.forEach(element => element.classList.add("reveal-ready"));
+
+if ("IntersectionObserver" in window) {
+    const revealObserver = new IntersectionObserver(entries => {
+        entries.forEach(entry => {
+            if (!entry.isIntersecting) return;
+            entry.target.classList.add("reveal-visible");
+            revealObserver.unobserve(entry.target);
+        });
+    }, { threshold: 0.12, rootMargin: "0px 0px -40px" });
+
+    revealTargets.forEach(element => revealObserver.observe(element));
+} else {
+    revealTargets.forEach(element => element.classList.add("reveal-visible"));
+}
 
 document.getElementById("closeImageZoom").addEventListener("click", () => {
     document.getElementById("imageZoomOverlay").classList.remove("open");

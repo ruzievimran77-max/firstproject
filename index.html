@@ -13,7 +13,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Oswald:wght@500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=black-buttons">
+    <link rel="stylesheet" href="style.css?v=header-layout-2">
     <script type="application/ld+json" id="productSchema">{
         "@context": "https://schema.org",
         "@type": "AutoPartsStore",
@@ -42,10 +42,6 @@
                 <span class="logo__mark">P</span>
                 <span class="logo__text">FUEL<span>PARTS</span></span>
             </a>
-            <button class="catalog-button" id="catalogButton" type="button">
-                <span class="catalog-button__icon">☰</span>
-                Каталог
-            </button>
             <div class="search-wrap" id="searchWrap">
                 <form class="search" id="searchForm" role="search">
                     <input id="searchInput" type="search" placeholder="Артикул, OEM, марка, модель, год, двигатель (напр. BMW F10 2015 насос)" autocomplete="off" aria-label="Умный поиск автозапчастей" aria-autocomplete="list" aria-controls="searchSuggestions">
@@ -72,11 +68,9 @@
     <nav class="main-nav" aria-label="Основная навигация">
         <div class="container main-nav__inner">
             <a href="#vehicle-picker">Подбор по авто</a>
-            <a href="#catalog">Каталог</a>
             <a href="#delivery">Доставка и оплата</a>
             <a href="#returns">Гарантия и возврат</a>
             <a href="#contacts">Контакты</a>
-            <button type="button" class="main-nav__admin" id="openAdminBtn">⚙ Управление каталогом</button>
         </div>
     </nav>
 
@@ -189,9 +183,20 @@
                 <div class="filters" id="filters">
                     <button class="filter active" type="button" data-category="all">Все товары</button>
                     <button class="filter" type="button" data-category="pumps">Топливные насосы</button>
+                    <button class="filter" type="button" data-category="fuelFilters">Топливные фильтры</button>
                     <button class="filter" type="button" data-category="sensors">Датчики кислорода</button>
+                    <button class="filter" type="button" data-category="fuelLevelSensors">Датчики уровня топлива</button>
+                    <button class="filter" type="button" data-category="hoses">Шланги и трубки</button>
                     <button class="filter" type="button" data-category="ignition">Свечные провода</button>
-                    <button class="filter" type="button" data-category="accessories">Фильтры и аксессуары</button>
+                    <button class="filter" type="button" data-category="ignitionCoils">Катушки зажигания</button>
+                    <button class="filter" type="button" data-category="thermostats">Термостаты</button>
+                    <button class="filter" type="button" data-category="fuelHeaters">Подогреватели топлива</button>
+                    <button class="filter" type="button" data-category="heaterValves">Клапаны отопителя</button>
+                    <button class="filter" type="button" data-category="lambda">Обманки лямбда-зонда</button>
+                    <button class="filter" type="button" data-category="fuelCaps">Крышки топливного бака</button>
+                    <button class="filter" type="button" data-category="oilPans">Поддоны АКПП</button>
+                    <button class="filter" type="button" data-category="chassis">Ходовая и ГРМ</button>
+                    <button class="filter" type="button" data-category="accessories">Аксессуары и комплектующие</button>
                 </div>
 
                 <div class="catalog-filters-panel" id="catalogFiltersPanel">
@@ -397,22 +402,6 @@
         <div id="productModalContent"></div>
     </section>
 
-    <div class="admin-overlay" id="adminOverlay"></div>
-    <section class="admin-modal" id="adminModal" role="dialog" aria-modal="true" aria-label="Управление каталогом">
-        <div class="admin-modal__header">
-            <div>
-                <p class="section-heading__eyebrow">Администрирование</p>
-                <h2>Управление товарами и массовое обновление</h2>
-            </div>
-            <button class="admin-modal__close" id="closeAdminModal" type="button" aria-label="Закрыть">×</button>
-        </div>
-        <div class="admin-tabs" role="tablist">
-            <button type="button" class="admin-tab active" data-admin-tab="edit" role="tab">Редактировать товар</button>
-            <button type="button" class="admin-tab" data-admin-tab="bulk" role="tab">Массовое обновление</button>
-            <button type="button" class="admin-tab" data-admin-tab="import" role="tab">Импорт / Экспорт JSON и CSV</button>
-        </div>
-        <div class="admin-modal__body" id="adminModalBody"></div>
-    </section>
 
     <div class="account-overlay" id="accountOverlay"></div>
     <section class="account-modal" id="accountModal" role="dialog" aria-modal="true" aria-labelledby="accountTitle">
