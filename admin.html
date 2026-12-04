@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex, nofollow">
+    <meta name="theme-color" content="#f5c400">
+    <title>Админ-панель — FuelParts KZ</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Oswald:wght@500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css?v=store-v5">
+</head>
+<body class="admin-body">
+    <div id="adminGateLoading" class="admin-gate">
+        <div class="admin-gate__card">
+            <a class="logo" href="/" aria-label="На главную">
+                <span class="logo__mark">P</span>
+                <span class="logo__text">FUEL<span>PARTS</span></span>
+            </a>
+            <h1>Проверка прав доступа…</h1>
+            <p class="admin-gate__muted">Проверяем сессию и серверную роль администратора в Supabase.</p>
+        </div>
+    </div>
+
+    <div id="adminAuthScreen" class="admin-gate" hidden>
+        <div class="admin-gate__card">
+            <a class="logo" href="/" aria-label="На главную">
+                <span class="logo__mark">P</span>
+                <span class="logo__text">FUEL<span>PARTS</span></span>
+            </a>
+            <h1 id="adminGateTitle">Вход в админ-панель</h1>
+            <p class="admin-gate__message" id="adminGateMessage" hidden role="alert"></p>
+
+            <div id="adminLoginBlock">
+                <p class="admin-gate__muted">Доступ разрешён только пользователям с подтверждённой серверной ролью администратора.</p>
+                <button class="account-google" id="adminGoogleLogin" type="button">
+                    <span class="account-google__mark" aria-hidden="true">G</span>
+                    Войти через Google
+                </button>
+                <div class="account-divider"><span>или через email</span></div>
+                <form id="adminLoginForm" class="account-form">
+                    <label>Email
+                        <input id="adminEmailInput" type="email" required autocomplete="email" placeholder="ruzievimran77@gmail.com">
+                    </label>
+                    <label>Пароль
+                        <span class="account-password">
+                            <input id="adminPasswordInput" type="password" required autocomplete="current-password" minlength="6" placeholder="Введите пароль">
+                            <button id="toggleAdminPass" type="button">Показать</button>
+                        </span>
+                    </label>
+                    <button class="account-submit" id="adminLoginSubmit" type="submit">Войти в панель</button>
+                </form>
+                <div class="admin-gate__footer">
+                    <a href="/">← Вернуться в магазин</a>
+                </div>
+            </div>
+
+            <div id="adminForbiddenBlock" hidden>
+                <p class="admin-gate__forbidden-note">
+                    Вы вошли как <strong id="adminCurrentEmail">—</strong>, однако у этого аккаунта нет серверной роли <code>admin</code>.
+                    Скрытие интерфейса не используется в качестве защиты — доступ заблокирован на уровне базы данных Supabase (RLS и RPC).
+                </p>
+                <div class="admin-gate__actions">
+                    <a class="account-submit admin-link-btn" href="/">Перейти в магазин</a>
+                    <button type="button" class="account-logout" id="adminGateSignOut">Выйти и сменить аккаунт</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="adminWorkspace" class="admin-workspace" hidden>
+        <header class="admin-topbar">
+            <div class="container admin-topbar__inner">
+                <div class="admin-topbar__brand">
+                    <a class="logo" href="/" aria-label="В магазин">
+                        <span class="logo__mark">P</span>
+                        <span class="logo__text">FUEL<span>PARTS</span></span>
+                    </a>
+                    <span class="admin-role-pill">ADMIN</span>
+                </div>
+                <div class="admin-topbar__meta">
+                    <span class="admin-topbar__email" id="adminTopEmail"></span>
+                    <a class="admin-btn-secondary admin-link-btn" href="/">Витрина</a>
+                    <button type="button" class="admin-btn-secondary" id="adminRefreshAll">Обновить</button>
+                    <button type="button" class="account-logout" id="adminSignOutBtn">Выйти</button>
+                </div>
+            </div>
+        </header>
+
+        <nav class="admin-nav" aria-label="Разделы админ-панели">
+            <div class="container admin-nav__inner" role="tablist">
+                <button type="button" class="admin-nav__tab active" data-admin-section="stats" role="tab" aria-selected="true">Статистика</button>
+                <button type="button" class="admin-nav__tab" data-admin-section="orders" role="tab" aria-selected="false">Заказы</button>
+                <button type="button" class="admin-nav__tab" data-admin-section="products" role="tab" aria-selected="false">Товары</button>
+                <button type="button" class="admin-nav__tab" data-admin-section="users" role="tab" aria-selected="false">Пользователи</button>
+            </div>
+        </nav>
+
+        <main class="container admin-main">
+            <div id="adminSeedBanner" class="admin-seed-banner" hidden>
+                <div>
+                    <strong>Таблица товаров в Supabase пуста</strong>
+                    <p>Сейчас витрина загружает данные из статического файла <code>catalog.json</code>, а серверное оформление заказов требует товары в таблице <code>public.products</code>. Загрузите каталог в базу одним нажатием или выполните <code>supabase/seed_products.sql</code>.</p>
+                </div>
+                <button type="button" class="admin-btn-primary" id="seedCatalogToDbBtn">Загрузить 304 товара из catalog.json</button>
+            </div>
+
+            <section id="adminSectionStats" class="admin-panel-section" data-section="stats">
+                <div class="admin-section-head">
+                    <div>
+                        <p class="section-heading__eyebrow">Сводка магазина</p>
+                        <h2>Статистика заказов и каталога</h2>
+                    </div>
+                </div>
+                <div class="admin-kpi-grid" id="adminKpiGrid"></div>
+                <div class="admin-status-breakdown" id="adminStatusBreakdown"></div>
+            </section>
+
+            <section id="adminSectionOrders" class="admin-panel-section" data-section="orders" hidden>
+                <div class="admin-section-head">
+                    <div>
+                        <p class="section-heading__eyebrow">Управление продажами</p>
+                        <h2>Заказы клиентов</h2>
+                    </div>
+                </div>
+                <div class="admin-toolbar">
+                    <input type="search" id="adminOrderSearch" placeholder="Поиск по № заказа, клиенту, телефону, email или товару…">
+                    <select id="adminOrderStatusFilter" aria-label="Фильтр по статусу">
+                        <option value="all">Все статусы</option>
+                        <option value="new">Новый</option>
+                        <option value="processing">В обработке</option>
+                        <option value="confirmed">Подтверждён</option>
+                        <option value="shipped">Отправлен</option>
+                        <option value="completed">Завершён</option>
+                        <option value="cancelled">Отменён</option>
+                    </select>
+                </div>
+                <div class="admin-list-wrap" id="adminOrdersContainer"></div>
+                <div class="pagination" id="adminOrdersPagination"></div>
+            </section>
+
+            <section id="adminSectionProducts" class="admin-panel-section" data-section="products" hidden>
+                <div class="admin-section-head">
+                    <div>
+                        <p class="section-heading__eyebrow">База Supabase</p>
+                        <h2>Управление товарами</h2>
+                    </div>
+                    <div class="admin-head-actions">
+                        <button type="button" class="admin-btn-primary" id="adminAddProductBtn">+ Добавить товар</button>
+                        <button type="button" class="admin-btn-secondary" id="adminSyncJsonBtn">Синхронизировать с catalog.json</button>
+                        <button type="button" class="admin-btn-secondary" id="adminExportJsonBtn">Экспорт JSON</button>
+                    </div>
+                </div>
+                <div class="admin-toolbar">
+                    <input type="search" id="adminProductSearch" placeholder="Поиск по ID, названию, бренду, артикулу, OEM…">
+                    <select id="adminProductCategoryFilter" aria-label="Фильтр по категории">
+                        <option value="all">Все категории</option>
+                        <option value="pumps">Топливные насосы</option>
+                        <option value="sensors">Датчики кислорода</option>
+                        <option value="ignition">Свечные провода</option>
+                        <option value="accessories">Фильтры и аксессуары</option>
+                    </select>
+                    <select id="adminProductStockFilter" aria-label="Фильтр по наличию">
+                        <option value="all">Любое наличие</option>
+                        <option value="in_stock">В наличии</option>
+                        <option value="out_of_stock">Нет в наличии (0)</option>
+                        <option value="inactive">Скрытые / неактивные</option>
+                    </select>
+                </div>
+                <div class="admin-list-wrap" id="adminProductsContainer"></div>
+                <div class="pagination" id="adminProductsPagination"></div>
+            </section>
+
+            <section id="adminSectionUsers" class="admin-panel-section" data-section="users" hidden>
+                <div class="admin-section-head">
+                    <div>
+                        <p class="section-heading__eyebrow">Безопасный каталог клиентов</p>
+                        <h2>Зарегистрированные пользователи</h2>
+                    </div>
+                </div>
+                <p class="admin-security-note">Отображаются только публичные учётные и статистические данные (без паролей, токенов и секретов).</p>
+                <div class="admin-toolbar">
+                    <input type="search" id="adminUserSearch" placeholder="Поиск по email, имени, телефону или ID…">
+                </div>
+                <div class="admin-list-wrap" id="adminUsersContainer"></div>
+                <div class="pagination" id="adminUsersPagination"></div>
+            </section>
+        </main>
+    </div>
+
+    <!-- Order Details Modal -->
+    <div class="admin-overlay" id="adminOrderOverlay"></div>
+    <section class="admin-modal" id="adminOrderModal" role="dialog" aria-modal="true" aria-label="Информация о заказе">
+        <div class="admin-modal__header">
+            <h2 id="adminOrderModalTitle">Заказ</h2>
+            <button type="button" class="admin-modal__close" id="closeAdminOrderModal" aria-label="Закрыть">×</button>
+        </div>
+        <div class="admin-modal__body" id="adminOrderModalBody"></div>
+    </section>
+
+    <!-- Product Create / Edit Modal -->
+    <div class="admin-overlay" id="adminProductOverlay"></div>
+    <section class="admin-modal" id="adminProductModal" role="dialog" aria-modal="true" aria-label="Редактор товара">
+        <div class="admin-modal__header">
+            <h2 id="adminProductModalTitle">Товар</h2>
+            <button type="button" class="admin-modal__close" id="closeAdminProductModal" aria-label="Закрыть">×</button>
+        </div>
+        <div class="admin-modal__body" id="adminProductModalBody"></div>
+    </section>
+
+    <!-- Delete Confirm Modal -->
+    <div class="confirm-overlay" id="adminDeleteOverlay"></div>
+    <section class="confirm-modal" id="adminDeleteModal" role="dialog" aria-modal="true" aria-labelledby="adminDeleteTitle">
+        <div class="confirm-modal__icon" aria-hidden="true">!</div>
+        <h2 id="adminDeleteTitle">Удалить товар?</h2>
+        <p id="adminDeleteDesc">Товар будет безвозвратно удалён из базы Supabase.</p>
+        <div class="confirm-modal__actions">
+            <button type="button" id="cancelAdminDelete">Отмена</button>
+            <button type="button" id="confirmAdminDelete" class="admin-confirm-danger">Удалить</button>
+        </div>
+    </section>
+
+    <div class="toast" id="toast" role="status"></div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="supabase-config.js"></script>
+    <script src="admin.js"></script>
+</body>
+</html>

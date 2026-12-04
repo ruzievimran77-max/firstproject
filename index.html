@@ -13,7 +13,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Oswald:wght@500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=header-layout-2">
+    <link rel="stylesheet" href="style.css?v=store-v5">
     <script type="application/ld+json" id="productSchema">{
         "@context": "https://schema.org",
         "@type": "AutoPartsStore",
@@ -75,6 +75,7 @@
             <a href="#delivery">Доставка и оплата</a>
             <a href="#returns">Гарантия и возврат</a>
             <a href="#contacts">Контакты</a>
+            <a href="/admin" id="navAdminLink" class="main-nav__admin" hidden>Админ-панель</a>
         </div>
     </nav>
 
@@ -345,6 +346,7 @@
             <h2>Корзина <span id="cartTitleCount">(0)</span></h2>
             <button id="closeCart" type="button" aria-label="Закрыть">×</button>
         </div>
+        <div class="cart-alerts" id="cartAlerts" hidden role="status"></div>
         <div class="cart-panel__body" id="cartItems">
             <div class="cart-empty">
                 <svg class="cart-empty__icon" width="58" height="58" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -363,30 +365,60 @@
     </aside>
 
     <div class="checkout-overlay" id="checkoutOverlay"></div>
-    <section class="checkout-modal" id="checkoutModal" aria-label="Оформление заказа">
+    <section class="checkout-modal" id="checkoutModal" role="dialog" aria-modal="true" aria-label="Оформление заказа">
         <button class="checkout-modal__close" id="closeCheckout" type="button" aria-label="Закрыть">×</button>
         <h2>Оформление заказа</h2>
-        <form id="checkoutForm">
-            <p class="checkout-modal__note">Это заявка на заказ. Наличие товара и итоговую стоимость подтвердит менеджер.</p>
-            <label>Имя<input type="text" name="name" required placeholder="Как к вам обращаться"></label>
-            <label>Телефон<input type="tel" name="phone" required placeholder="+7 (___) ___-__-__"></label>
-            <label>Адрес доставки<input type="text" name="address" required placeholder="Город, улица, дом"></label>
-            <label>Способ получения
-                <select name="delivery">
-                    <option>Доставка курьером</option>
-                    <option>Самовывоз</option>
-                    <option>Отправка по Казахстану</option>
+        <form id="checkoutForm" novalidate>
+            <p class="checkout-modal__note">Заявка сохраняется в вашем аккаунте и проверяется по актуальным ценам и наличию на сервере. Наличие и итоговую стоимость подтвердит менеджер.</p>
+            <p class="checkout-modal__error" id="checkoutError" hidden role="alert"></p>
+            <div class="checkout-summary" id="checkoutItemsSummary"></div>
+            <label>Имя *
+                <input id="checkoutName" type="text" name="name" required minlength="2" maxlength="80" autocomplete="name" placeholder="Как к вам обращаться">
+            </label>
+            <label>Телефон *
+                <input id="checkoutPhone" type="tel" name="phone" required maxlength="40" autocomplete="tel" placeholder="+7 (700) 000-00-00">
+            </label>
+            <label>Способ получения *
+                <select id="checkoutDelivery" name="delivery" required>
+                    <option value="Доставка курьером">Доставка курьером</option>
+                    <option value="Самовывоз">Самовывоз (г. Алматы)</option>
+                    <option value="Отправка по Казахстану">Отправка по Казахстану</option>
                 </select>
             </label>
-            <label>Способ оплаты
-                <select name="payment">
-                    <option>Уточнить при звонке</option>
+            <label id="checkoutAddressField">Адрес доставки *
+                <input id="checkoutAddress" type="text" name="address" required maxlength="300" autocomplete="street-address" placeholder="Город, улица, дом, кв.">
+            </label>
+            <label>Способ оплаты *
+                <select id="checkoutPayment" name="payment" required>
+                    <option value="Наличными или картой при получении">Наличными или картой при получении</option>
+                    <option value="Перевод / счёт Kaspi (после подтверждения менеджером)">Перевод / счёт Kaspi (после подтверждения менеджером)</option>
+                    <option value="Уточнить при звонке">Уточнить при звонке</option>
                 </select>
             </label>
-            <label>Комментарий<textarea name="comment" rows="3" placeholder="VIN, артикул или пожелания"></textarea></label>
-            <div class="checkout-modal__total"><span>К оплате:</span><strong id="checkoutTotal">0 ₸</strong></div>
-            <button type="submit">Подтвердить заказ</button>
+            <p class="checkout-payment-note">Онлайн-оплата картой на сайте пока не подключена — списание средств не производится до подтверждения заказа менеджером.</p>
+            <label>Комментарий к заказу
+                <textarea id="checkoutComment" name="comment" rows="3" maxlength="1000" placeholder="VIN-код автомобиля, артикул или пожелания по доставке"></textarea>
+            </label>
+            <div class="checkout-modal__total">
+                <span>Итого к оплате:</span>
+                <strong id="checkoutTotal">0 ₸</strong>
+            </div>
+            <button type="submit" id="checkoutSubmitBtn">Подтвердить заказ</button>
         </form>
+    </section>
+
+    <div class="order-success-overlay" id="orderSuccessOverlay"></div>
+    <section class="order-success-modal" id="orderSuccessModal" role="dialog" aria-modal="true" aria-labelledby="orderSuccessTitle">
+        <button class="checkout-modal__close" id="closeOrderSuccess" type="button" aria-label="Закрыть">×</button>
+        <div class="order-success-modal__badge" aria-hidden="true">✓</div>
+        <h2 id="orderSuccessTitle">Заявка на заказ оформлена</h2>
+        <p class="order-success-modal__subtitle" id="orderSuccessSubtitle">Заказ успешно передан в обработку.</p>
+        <div class="order-success-modal__card" id="orderSuccessDetails"></div>
+        <p class="order-success-modal__disclaimer">Онлайн-списание не производилось. Статус оплаты обновится после подтверждения наличия менеджером или подключения платёжного шлюза.</p>
+        <div class="order-success-modal__actions">
+            <button type="button" class="account-submit" id="orderSuccessGoOrders">История заказов</button>
+            <button type="button" class="admin-btn-secondary" id="orderSuccessContinue">Продолжить покупки</button>
+        </div>
     </section>
 
     <div class="confirm-overlay" id="clearCartOverlay"></div>
@@ -449,13 +481,33 @@
                 </div>
             </div>
             <div id="accountDashboard" hidden>
-                <section class="account-section account-profile">
+                <div class="account-userbar">
+                    <div class="account-userbar__info">
+                        <img class="account-avatar-preview account-avatar-preview--sm" id="profileAvatarBar" alt="" hidden>
+                        <div>
+                            <strong id="accountUserbarName">Личный кабинет</strong>
+                            <small id="accountUserbarEmail"></small>
+                        </div>
+                    </div>
+                    <div class="account-userbar__actions">
+                        <a href="/admin" id="accountAdminLink" class="account-admin-btn" hidden>Админ-панель</a>
+                        <button class="account-logout" id="accountSignOut" type="button">Выйти</button>
+                    </div>
+                </div>
+                <div class="account-dash-tabs" role="tablist" aria-label="Разделы личного кабинета">
+                    <button type="button" class="account-dash-tab active" data-dash-tab="profile" role="tab" aria-selected="true">Профиль</button>
+                    <button type="button" class="account-dash-tab" data-dash-tab="orders" role="tab" aria-selected="false">Заказы</button>
+                    <button type="button" class="account-dash-tab" data-dash-tab="favorites" role="tab" aria-selected="false">Избранное</button>
+                    <button type="button" class="account-dash-tab" data-dash-tab="garage" role="tab" aria-selected="false">Мои авто</button>
+                    <button type="button" class="account-dash-tab" data-dash-tab="settings" role="tab" aria-selected="false">Настройки</button>
+                </div>
+
+                <section class="account-section account-profile" data-dash-panel="profile">
                     <div class="account-section__heading">
                         <div>
                             <p class="section-heading__eyebrow">Ваши данные</p>
                             <h3>Мой профиль</h3>
                         </div>
-                        <button class="account-logout" id="accountSignOut" type="button">Выйти</button>
                     </div>
                     <img class="account-avatar-preview" id="profileAvatarPreview" alt="Фотография профиля" hidden>
                     <form id="profileForm" class="account-form">
@@ -465,22 +517,27 @@
                         <label>Имя
                             <input id="profileName" name="name" type="text" maxlength="80" autocomplete="name" placeholder="Ваше имя">
                         </label>
-                        <label>Ссылка на фотографию профиля
+                        <label>Телефон (для быстрого оформления заказа)
+                            <input id="profilePhone" name="phone" type="tel" maxlength="40" autocomplete="tel" placeholder="+7 (700) 000-00-00">
+                        </label>
+                        <label>Адрес доставки по умолчанию
+                            <input id="profileAddress" name="address" type="text" maxlength="300" autocomplete="street-address" placeholder="Город, улица, дом">
+                        </label>
+                        <label>Ссылка на фотографию профиля (HTTPS)
                             <input id="profileAvatar" name="avatar" type="url" maxlength="500" placeholder="https://...">
                         </label>
                         <button class="account-submit" type="submit">Сохранить профиль</button>
                     </form>
                 </section>
-                <section class="account-section">
-                    <div class="account-section__heading"><div><p class="section-heading__eyebrow">Безопасность</p><h3>Настройки аккаунта</h3></div></div>
-                    <form id="accountSecurityForm" class="account-form">
-                        <label>Новый пароль
-                            <input id="accountNewPassword" type="password" minlength="8" autocomplete="new-password" required placeholder="Не менее 8 символов">
-                        </label>
-                        <button class="account-submit" type="submit">Изменить пароль</button>
-                    </form>
+                <section class="account-section" data-dash-panel="orders" hidden>
+                    <div class="account-section__heading"><div><p class="section-heading__eyebrow">Покупки</p><h3>История заказов</h3></div></div>
+                    <div class="account-list" id="accountOrdersList"></div>
                 </section>
-                <section class="account-section">
+                <section class="account-section" data-dash-panel="favorites" hidden>
+                    <div class="account-section__heading"><div><p class="section-heading__eyebrow">Каталог</p><h3>Избранные товары</h3></div></div>
+                    <div class="account-list" id="accountFavoritesList"></div>
+                </section>
+                <section class="account-section" data-dash-panel="garage" hidden>
                     <div class="account-section__heading"><div><p class="section-heading__eyebrow">Гараж</p><h3>Сохранённые автомобили</h3></div></div>
                     <form id="vehicleForm" class="account-inline-form">
                         <input name="make" required maxlength="80" placeholder="Марка" aria-label="Марка автомобиля">
@@ -491,13 +548,14 @@
                     </form>
                     <div class="account-list" id="savedVehiclesList"></div>
                 </section>
-                <section class="account-section">
-                    <div class="account-section__heading"><div><p class="section-heading__eyebrow">Каталог</p><h3>Избранные товары</h3></div></div>
-                    <div class="account-list" id="accountFavoritesList"></div>
-                </section>
-                <section class="account-section">
-                    <div class="account-section__heading"><div><p class="section-heading__eyebrow">Покупки</p><h3>История заказов</h3></div></div>
-                    <div class="account-list" id="accountOrdersList"></div>
+                <section class="account-section" data-dash-panel="settings" hidden>
+                    <div class="account-section__heading"><div><p class="section-heading__eyebrow">Безопасность</p><h3>Настройки аккаунта</h3></div></div>
+                    <form id="accountSecurityForm" class="account-form">
+                        <label>Новый пароль
+                            <input id="accountNewPassword" type="password" minlength="8" autocomplete="new-password" required placeholder="Не менее 8 символов">
+                        </label>
+                        <button class="account-submit" type="submit">Изменить пароль</button>
+                    </form>
                 </section>
             </div>
         </div>

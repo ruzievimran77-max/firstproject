@@ -1,9 +1,15 @@
-/* FuelParts KZ — Catalog, Smart Search, Vehicle Picker, SEO & Admin */
+/* FuelParts KZ — Catalog, Smart Search, Vehicle Picker, Cart, Checkout & Supabase Auth */
 
 const DEFAULT_SEO = {
     title: "FuelParts KZ — Автозапчасти, топливные насосы и датчики с подбором по авто",
     description: "Интернет-магазин автозапчастей FuelParts KZ в Алматы и Казахстане: топливные насосы, датчики кислорода, фильтры, свечные провода. Умный поиск по OEM-номеру, артикулу, марке, модели, году и двигателю автомобиля."
 };
+
+const CATALOG_CACHE_KEY = "fuelpartsProductsCache_v2";
+const CATALOG_CACHE_TTL_MS = 10 * 60 * 1000;
+const PRODUCT_FALLBACK_SVG = "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240"><rect width="240" height="240" fill="#f7f8f8"/><circle cx="120" cy="112" r="42" fill="#e6e9eb"/><path d="M102 112h36M120 94v36" stroke="#b0b6ba" stroke-width="5" stroke-linecap="round"/><text x="120" y="182" text-anchor="middle" font-family="Arial,sans-serif" font-size="13" fill="#8c9296">Нет фото</text></svg>'
+);
 
 let products = [
     { id: 105880851, category: "pumps", partCategory: "Топливные насосы", brand: "MASUMA", name: "Топливный насос MASUMA MPU-109", article: "MPU-109", oemNumbers: ["23221-50100"], analogNumbers: ["MPU-109"], isOriginal: "Аналог", compatibilityStatus: "Подтверждено", price: 8500, badge: "Хит", image: "https://resources.cdn-kaspi.kz/img/m/p/hd9/hfe/64443595259934.jpg?format=gallery-large", gallery: ["https://resources.cdn-kaspi.kz/img/m/p/hd9/hfe/64443595259934.jpg?format=gallery-large"], description: "Электрический топливный насос MASUMA MPU-109 для автомобилей Mitsubishi и Toyota 1997–2009 годов выпуска.", compatibility: [{ make: "Mitsubishi", model: "Montero / Pajero", yearFrom: 1997, yearTo: 2009, fuelType: "Бензин", verified: true }, { make: "Toyota", model: "Land Cruiser Prado", yearFrom: 1997, yearTo: 2009, fuelType: "Бензин", verified: true }] },
@@ -12,39 +18,139 @@ let products = [
 ];
 
 const fallbackProducts = [...products];
+let catalogLoaded = false;
+let catalogSource = "fallback";
+let lastCatalogRefreshAt = 0;
 
 let cart = (() => {
     try {
-        return JSON.parse(localStorage.getItem("fuelpartsCart") || "[]");
+        const raw = JSON.parse(localStorage.getItem("fuelpartsCart") || "[]");
+        return Array.isArray(raw) ? raw.flatMap(item => {
+            if (!item || typeof item !== "object") return [];
+            const id = Number(item.id);
+            const quantity = Number(item.quantity);
+            if (!Number.isSafeInteger(id) || id < 1 || !Number.isInteger(quantity) || quantity < 1) return [];
+            const rawPrice = item.price != null ? item.price : item.cachedPrice;
+            const price = rawPrice == null ? null : Number(rawPrice);
+            return [{
+                id,
+                quantity: Math.min(99, quantity),
+                cachedPrice: Number.isFinite(price) && price >= 0 ? price : null,
+                name: String(item.name || "").slice(0, 250),
+                article: String(item.article || "").slice(0, 100),
+                image: String(item.image || "").slice(0, 1000)
+            }];
+        }) : [];
     } catch (_) {
         return [];
     }
 })();
 let favorites = (() => {
     try {
-        return new Set(JSON.parse(localStorage.getItem("fuelpartsFavorites") || "[]"));
+        const raw = JSON.parse(localStorage.getItem("fuelpartsFavorites") || "[]");
+        return new Set((Array.isArray(raw) ? raw : []).map(Number).filter(n => Number.isSafeInteger(n) && n > 0));
     } catch (_) {
         return new Set();
     }
 })();
 let supabaseClient = null;
 let accountUser = null;
+let accountProfile = { display_name: "", avatar_url: "", phone: "", default_address: "" };
+let isAdminUser = false;
 let accountMode = "login";
+let activeDashboardTab = "profile";
 let accountHydrating = false;
 let accountWriteQueue = Promise.resolve();
 let savedVehicles = [];
 let accountOrders = [];
 let accountRecoveryActive = false;
 let accountLoadPendingUser = null;
+let lastAccountSyncAt = 0;
+let checkoutSubmitting = false;
+let checkoutIdempotencyKey = "";
 
 let activeCategory = "all";
 let favoritesOnly = false;
 let catalogPageSize = 12;
 let catalogCurrentPage = 1;
 let lastSearchMeta = { partialFallback: false, query: "" };
-let activeAdminTab = "edit";
-let selectedAdminProductId = null;
-let bulkSelectedIds = new Set();
+
+function debounce(fn, wait = 150) {
+    let timer;
+    return (...args) => {
+        clearTimeout(timer);
+        timer = setTimeout(() => fn(...args), wait);
+    };
+}
+
+function sanitizeMediaUrl(url) {
+    const clean = String(url || "").trim();
+    if (!clean) return "";
+    if (/^https:\/\//i.test(clean) || /^http:\/\//i.test(clean)) return clean;
+    if (/^\/[^/]/.test(clean) || /^assets\//i.test(clean)) return clean;
+    return "";
+}
+
+window.fuelpartsImgError = function (img) {
+    if (!img || img.dataset.fallbackApplied === "1") return;
+    img.dataset.fallbackApplied = "1";
+    img.src = PRODUCT_FALLBACK_SVG;
+};
+
+function generateIdempotencyKey() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+        return `ord_${window.crypto.randomUUID()}`;
+    }
+    return `ord_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function getCheckoutIdempotencyKey() {
+    if (checkoutIdempotencyKey) return checkoutIdempotencyKey;
+
+    const userId = accountUser?.id || "";
+    const cartFingerprint = JSON.stringify(cart
+        .map(item => [Number(item.id), Number(item.quantity)])
+        .sort((a, b) => a[0] - b[0]));
+    try {
+        const saved = JSON.parse(sessionStorage.getItem("fuelpartsPendingOrder") || "null");
+        if (saved?.key && saved.userId === userId && saved.cartFingerprint === cartFingerprint) {
+            checkoutIdempotencyKey = saved.key;
+            return checkoutIdempotencyKey;
+        }
+    } catch (_) {}
+
+    checkoutIdempotencyKey = generateIdempotencyKey();
+    try {
+        sessionStorage.setItem("fuelpartsPendingOrder", JSON.stringify({
+            key: checkoutIdempotencyKey,
+            userId,
+            cartFingerprint
+        }));
+    } catch (_) {}
+    return checkoutIdempotencyKey;
+}
+
+function clearCheckoutIdempotencyKey() {
+    checkoutIdempotencyKey = "";
+    try {
+        sessionStorage.removeItem("fuelpartsPendingOrder");
+    } catch (_) {}
+}
+
+function normalizePhoneDigits(phone) {
+    return String(phone || "").replace(/\D/g, "");
+}
+
+function isValidPhone(phone) {
+    const digits = normalizePhoneDigits(phone);
+    return digits.length >= 10 && digits.length <= 15;
+}
+
+function syncStickyHeaderHeight() {
+    const header = document.querySelector(".header");
+    if (!header) return;
+    document.documentElement.style.setProperty("--header-h", `${header.offsetHeight}px`);
+}
 
 // --- Transliteration, Slugs & Code Normalization ---
 
@@ -256,13 +362,45 @@ function buildSearchIndex(product) {
     };
 }
 
+function mapDbProductRow(row) {
+    if (!row || typeof row !== "object") return null;
+    return {
+        schemaVersion: row.schema_version ?? 2,
+        id: row.id,
+        name: row.name,
+        partName: row.part_name || row.name,
+        brand: row.brand,
+        price: row.price != null ? Number(row.price) : null,
+        category: row.category,
+        partCategory: row.part_category,
+        article: row.article,
+        oemNumbers: row.oem_numbers,
+        analogNumbers: row.analog_numbers,
+        isOriginal: row.is_original,
+        compatibilityStatus: row.compatibility_status,
+        compatibility: row.compatibility,
+        badge: row.badge,
+        image: row.image,
+        gallery: row.gallery,
+        description: row.description,
+        specifications: row.specifications,
+        stock: row.stock,
+        trackStock: row.track_stock,
+        isActive: row.is_active,
+        rating: row.rating,
+        reviews: row.reviews,
+        kaspiUrl: row.kaspi_url,
+        seo: row.seo
+    };
+}
+
 function normalizeProduct(item, index = 0) {
     const id = Number(item.id || Date.now() + index);
     const fallback = fallbackProducts.find(p => p.id === id);
     const name = repairMojibake(item.name || item.title || fallback?.name || "");
     const brand = repairMojibake(item.brand || fallback?.brand || "");
     const category = item.category || fallback?.category || "accessories";
-    const partCategory = item.partCategory || inferPartCategory(name, category);
+    const partCategory = item.partCategory || item.part_category || inferPartCategory(name, category);
     const article = String(item.article || item.sku || extractArticleFromName(name) || "").trim();
     const oemNumbers = Array.isArray(item.oemNumbers)
         ? item.oemNumbers.map(s => String(s).trim()).filter(Boolean)
@@ -270,25 +408,30 @@ function normalizeProduct(item, index = 0) {
     const analogNumbers = Array.isArray(item.analogNumbers)
         ? item.analogNumbers.map(s => String(s).trim()).filter(Boolean)
         : (typeof item.analogNumbers === "string" ? item.analogNumbers.split(/[,;]+/).map(s => s.trim()).filter(Boolean) : []);
-    const isOriginal = item.isOriginal || inferOriginality(brand);
+    const isOriginal = item.isOriginal || item.is_original || inferOriginality(brand);
     const compatibility = Array.isArray(item.compatibility)
         ? item.compatibility.map(normalizeCompatibilityRow).filter(Boolean)
         : (fallback?.compatibility || []);
-    let compatibilityStatus = item.compatibilityStatus;
+    let compatibilityStatus = item.compatibilityStatus || item.compatibility_status;
     if (!compatibilityStatus) {
         compatibilityStatus = compatibility.length ? "Подтверждено" : "Требует проверки";
     }
     const price = item.price == null || item.price === "" ? null : Number(item.price);
-    const image = item.image || (Array.isArray(item.gallery) ? item.gallery[0] : "") || fallback?.image || "";
-    const gallery = Array.isArray(item.gallery) && item.gallery.length ? item.gallery : (image ? [image] : []);
+    const rawImg = item.image || (Array.isArray(item.gallery) ? item.gallery[0] : "") || fallback?.image || "";
+    const image = sanitizeMediaUrl(rawImg);
+    const gallery = Array.isArray(item.gallery) && item.gallery.length
+        ? item.gallery.map(sanitizeMediaUrl).filter(Boolean)
+        : (image ? [image] : []);
+    const rawStock = item.stock == null || item.stock === "" ? 1 : Number(item.stock);
+    const stock = Number.isFinite(rawStock) ? Math.max(0, Math.floor(rawStock)) : 1;
 
     const normalized = {
         schemaVersion: 2,
         id,
         name,
-        partName: item.partName || name,
+        partName: item.partName || item.part_name || name,
         brand,
-        price: Number.isFinite(price) ? price : null,
+        price: Number.isFinite(price) && price >= 0 ? price : null,
         category,
         partCategory,
         article,
@@ -302,10 +445,12 @@ function normalizeProduct(item, index = 0) {
         gallery,
         description: repairMojibake(item.description || fallback?.description || `${name}. Применимость к автомобилю требует проверки по VIN или каталогу.`),
         specifications: Array.isArray(item.specifications) ? item.specifications : [],
-        stock: item.stock ?? 1,
+        stock,
+        trackStock: Boolean(item.trackStock ?? item.track_stock ?? false),
+        isActive: item.isActive ?? item.is_active ?? true,
         rating: Number(item.rating ?? 0),
         reviews: Number(item.reviews ?? 0),
-        kaspiUrl: item.kaspiUrl || ""
+        kaspiUrl: sanitizeMediaUrl(item.kaspiUrl || item.kaspi_url || "")
     };
 
     normalized.specifications = buildSpecifications(normalized);
@@ -328,17 +473,11 @@ function normalizeCatalog(items) {
     (items || []).forEach((item, idx) => {
         if (!item) return;
         const p = normalizeProduct(item, idx);
-        if (!p.name || seenIds.has(p.id)) return;
+        if (!p.name || p.isActive === false || seenIds.has(p.id)) return;
         seenIds.add(p.id);
         result.push(p);
     });
     return result;
-}
-
-function persistCatalogToLocal() {
-    const serializable = products.map(({ _search, ...rest }) => rest);
-    localStorage.setItem("fuelpartsCatalog", JSON.stringify(serializable));
-    localStorage.setItem("fuelpartsCatalogImported", "true");
 }
 
 // --- Smart Search & Fuzzy Matching Engine ---
@@ -765,7 +904,10 @@ function applyVehiclePicker(scrollToCatalog = true) {
                 <strong>Подобранные запчасти для:</strong> ${escapeHtml(parts.join(" • "))}
                 <span class="active-vehicle-banner__count">Найдено: ${visible.length}</span>
             </div>
-            <button type="button" id="bannerResetVehicle">Сбросить подбор</button>
+            <div class="active-vehicle-banner__actions">
+                <button type="button" id="bannerSaveVehicle" class="banner-save-btn">Сохранить авто в гараж</button>
+                <button type="button" id="bannerResetVehicle">Сбросить подбор</button>
+            </div>
         `;
         resetBtn.hidden = false;
         if (scrollToCatalog) {
@@ -959,6 +1101,49 @@ function formatPrice(price) {
     return new Intl.NumberFormat("kk-KZ").format(price) + " ₸";
 }
 
+function renderCatalogSkeletons(count = 8) {
+    const productGrid = document.getElementById("products");
+    if (!productGrid) return;
+    document.getElementById("productCount").textContent = "Загрузка каталога…";
+    document.getElementById("pagination").innerHTML = "";
+    productGrid.innerHTML = Array.from({ length: count }, () => `
+        <article class="product product--skeleton" aria-hidden="true">
+            <div class="product__image skeleton-box"></div>
+            <div class="product__info">
+                <div class="skeleton-line skeleton-line--sm"></div>
+                <div class="skeleton-line skeleton-line--lg"></div>
+                <div class="skeleton-line skeleton-line--md"></div>
+                <div class="skeleton-line skeleton-line--btn"></div>
+            </div>
+        </article>
+    `).join("");
+}
+
+function renderCatalogError(message = "Не удалось загрузить каталог товаров") {
+    const productGrid = document.getElementById("products");
+    if (!productGrid) return;
+    document.getElementById("productCount").textContent = "Ошибка загрузки";
+    document.getElementById("pagination").innerHTML = "";
+    productGrid.innerHTML = `
+        <div class="catalog-empty catalog-empty--error">
+            <strong>Ошибка соединения</strong>
+            <p>${escapeHtml(message)}. Проверьте подключение к интернету и повторите попытку.</p>
+            <button type="button" id="retryLoadCatalog">Повторить загрузку</button>
+        </div>
+    `;
+}
+
+function getStockDisplay(product) {
+    const available = product.stock > 0 && product.isActive !== false;
+    if (!available) {
+        return { available: false, className: "product__stock--out", label: "○ Нет в наличии" };
+    }
+    if (product.trackStock) {
+        return { available: true, className: "", label: `● В наличии (${product.stock} шт.)` };
+    }
+    return { available: true, className: "product__stock--pending", label: "◷ Наличие уточнит менеджер" };
+}
+
 function renderProducts(items = products) {
     const productGrid = document.getElementById("products");
     const countWord = items.length === 1 ? "товар" : (items.length >= 2 && items.length <= 4 ? "товара" : "товаров");
@@ -994,15 +1179,19 @@ function renderProducts(items = products) {
     productGrid.innerHTML = visibleItems.map((product, index) => {
         const slug = getProductSlug(product);
         const oemPreview = product.oemNumbers?.[0] || "";
+        const stockDisplay = getStockDisplay(product);
+        const inStock = stockDisplay.available;
+        const canOrder = inStock && product.price != null && product.price > 0;
+        const imgSrc = sanitizeMediaUrl(product.image) || PRODUCT_FALLBACK_SVG;
         return `
-        <article class="product" data-product-id="${product.id}">
+        <article class="product${inStock ? "" : " product--out"}" data-product-id="${product.id}">
             <div class="product__image">
                 <div class="product__badges">
                     ${product.badge ? `<span class="product__badge">${escapeHtml(product.badge)}</span>` : ""}
                     <span class="product__orig-badge ${getOriginalityBadgeClass(product.isOriginal)}">${escapeHtml(product.isOriginal === "Оригинал / OEM-поставщик" ? "OEM" : product.isOriginal)}</span>
                 </div>
                 <button class="product__favorite ${favorites.has(product.id) ? "active" : ""}" type="button" data-favorite="${product.id}" aria-label="В избранное">${favorites.has(product.id) ? "♥" : "♡"}</button>
-                <img class="product__photo" src="${escapeHtml(product.image)}" alt="${escapeHtml(product.name)}" loading="${index < 8 ? "eager" : "lazy"}" decoding="async">
+                <img class="product__photo" src="${escapeHtml(imgSrc)}" alt="${escapeHtml(product.name)}" width="300" height="220" loading="${index < 4 ? "eager" : "lazy"}" fetchpriority="${index < 4 ? "high" : "auto"}" decoding="async" onerror="window.fuelpartsImgError(this)">
             </div>
             <div class="product__info">
                 <div class="product__meta-row">
@@ -1018,11 +1207,11 @@ function renderProducts(items = products) {
                 <div class="product__bottom">
                     <div>
                         <div class="product__price">${product.price != null ? formatPrice(product.price) : "Цена по запросу"}</div>
-                        <span class="product__stock">${product.stock > 0 ? "● В наличии" : "○ Под заказ"}</span>
+                        <span class="product__stock${stockDisplay.className ? ` ${stockDisplay.className}` : ""}">${stockDisplay.label}</span>
                     </div>
                     <div>
                         <a class="product__details" href="?product=${encodeURIComponent(slug)}" data-details="${product.id}">Подробнее</a>
-                        <button class="product__cart" type="button" data-id="${product.id}" aria-label="Добавить в корзину">В корзину</button>
+                        <button class="product__cart" type="button" data-id="${product.id}" ${canOrder ? "" : "disabled"} aria-label="${inStock ? "Добавить в корзину" : "Нет в наличии"}">${inStock ? "В корзину" : "Нет в наличии"}</button>
                     </div>
                 </div>
             </div>
@@ -1177,6 +1366,18 @@ function updateSeoForProduct(product) {
         });
     }
 
+    const offer = {
+        "@type": "Offer",
+        "url": url.toString(),
+        "priceCurrency": "KZT",
+        "price": product.price != null ? product.price : 0
+    };
+    if (product.trackStock) {
+        offer.availability = product.stock > 0
+            ? "https://schema.org/InStock"
+            : "https://schema.org/OutOfStock";
+    }
+
     const schema = {
         "@context": "https://schema.org",
         "@type": "Product",
@@ -1188,13 +1389,7 @@ function updateSeoForProduct(product) {
         "description": desc,
         "brand": { "@type": "Brand", "name": product.brand || "FuelParts" },
         "additionalProperty": additionalProperties,
-        "offers": {
-            "@type": "Offer",
-            "url": url.toString(),
-            "priceCurrency": "KZT",
-            "price": product.price != null ? product.price : 0,
-            "availability": product.stock > 0 ? "https://schema.org/InStock" : "https://schema.org/PreOrder"
-        }
+        "offers": offer
     };
     if (product.rating > 0 && product.reviews > 0) {
         schema.aggregateRating = {
@@ -1204,7 +1399,7 @@ function updateSeoForProduct(product) {
         };
     }
     const schemaEl = document.getElementById("productSchema");
-    if (schemaEl) schemaEl.textContent = JSON.stringify(schema);
+    if (schemaEl) schemaEl.textContent = JSON.stringify(schema).replace(/</g, "\\u003c");
 }
 
 // --- Product Detail Page ---
@@ -1347,6 +1542,11 @@ function renderProductPage(product) {
 
     const gallery = getProductGallery(product);
     const specifications = product.specifications || [];
+    const stockDisplay = getStockDisplay(product);
+    const inStock = stockDisplay.available;
+    const canOrder = inStock && product.price != null && product.price > 0;
+    const maxQty = product.trackStock ? Math.max(1, product.stock) : 99;
+    const isFav = favorites.has(product.id);
 
     document.getElementById("catalogMain").hidden = true;
     document.getElementById("productPage").hidden = false;
@@ -1355,6 +1555,9 @@ function renderProductPage(product) {
         <div class="product-page-topbar">
             <button class="product-back-button" type="button" data-back-catalog>
                 <span aria-hidden="true">←</span> Назад в каталог
+            </button>
+            <button class="product-detail__fav ${isFav ? "active" : ""}" type="button" data-detail-fav="${product.id}">
+                ${isFav ? "♥ В избранном" : "♡ В избранное"}
             </button>
         </div>
         <nav class="product-breadcrumbs" aria-label="Навигационная цепочка">
@@ -1365,13 +1568,13 @@ function renderProductPage(product) {
         <div class="product-detail">
             <div class="product-detail__gallery">
                 <div class="product-detail__main-image" data-zoom-image>
-                    <img id="productMainImage" src="${escapeHtml(gallery[0] || "")}" alt="${escapeHtml(product.name)}">
+                    <img id="productMainImage" src="${escapeHtml(gallery[0] || PRODUCT_FALLBACK_SVG)}" alt="${escapeHtml(product.name)}" onerror="window.fuelpartsImgError(this)">
                 </div>
                 ${gallery.length > 1 ? `
                     <div class="product-detail__thumbs">
                         ${gallery.map((image, index) => `
                             <button class="product-detail__thumb ${index === 0 ? "active" : ""}" type="button" data-main-image="${escapeHtml(image)}" aria-label="Показать фотографию товара">
-                                <img src="${escapeHtml(image)}" alt="">
+                                <img src="${escapeHtml(image)}" alt="" onerror="window.fuelpartsImgError(this)">
                             </button>
                         `).join("")}
                     </div>
@@ -1391,7 +1594,7 @@ function renderProductPage(product) {
                 </div>
                 ${product.reviews > 0 ? `<div class="product-detail__rating">★ ${product.rating} (${product.reviews} отзывов)</div>` : ""}
                 <div class="product-detail__price">${product.price != null ? formatPrice(product.price) : "Цена по запросу"}</div>
-                <span class="product-detail__stock">${product.stock > 0 ? "● В наличии" : "○ Под заказ"}</span>
+                <span class="product-detail__stock${stockDisplay.className ? ` ${stockDisplay.className}` : ""}">${stockDisplay.label}</span>
                 <p class="product-detail__short">${escapeHtml(product.description)}</p>
                 <div class="product-detail__delivery">
                     <strong>Доставка:</strong> по Алматы за 1–2 дня<br>
@@ -1399,15 +1602,15 @@ function renderProductPage(product) {
                 </div>
                 <div class="product-detail__quantity">
                     <span>Количество</span>
-                    <div class="quantity-control">
+                    <div class="quantity-control" data-max-qty="${maxQty}">
                         <button type="button" data-quantity-minus aria-label="Уменьшить количество">−</button>
                         <output id="productQuantity">1</output>
-                        <button type="button" data-quantity-plus aria-label="Увеличить количество">+</button>
+                        <button type="button" data-quantity-plus aria-label="Увеличить количество" ${canOrder ? "" : "disabled"}>+</button>
                     </div>
                 </div>
                 <div class="product-detail__actions">
-                    <button class="product-detail__add" type="button" data-detail-add="${product.id}">Добавить в корзину</button>
-                    <button class="product-detail__buy" type="button" data-detail-buy="${product.id}">Купить сейчас</button>
+                    <button class="product-detail__add" type="button" data-detail-add="${product.id}" ${canOrder ? "" : "disabled"}>${inStock ? "Добавить в корзину" : "Нет в наличии"}</button>
+                    <button class="product-detail__buy" type="button" data-detail-buy="${product.id}" ${canOrder ? "" : "disabled"}>Купить сейчас</button>
                 </div>
             </div>
         </div>
@@ -1435,11 +1638,13 @@ function renderProductPage(product) {
             <section class="similar-products">
                 <h2>Похожие и совместимые товары</h2>
                 <div class="products">
-                    ${similar.map(item => `
+                    ${similar.map(item => {
+                        const sInStock = item.stock > 0 && item.isActive !== false && item.price != null && item.price > 0;
+                        return `
                         <article class="product" data-similar-id="${item.id}">
                             <div class="product__image">
                                 ${item.badge ? `<span class="product__badge">${escapeHtml(item.badge)}</span>` : ""}
-                                <img class="product__photo" src="${escapeHtml(item.image)}" alt="${escapeHtml(item.name)}">
+                                <img class="product__photo" src="${escapeHtml(sanitizeMediaUrl(item.image) || PRODUCT_FALLBACK_SVG)}" alt="${escapeHtml(item.name)}" loading="lazy" decoding="async" onerror="window.fuelpartsImgError(this)">
                             </div>
                             <div class="product__info">
                                 <div class="product__brand">${escapeHtml(item.brand)}</div>
@@ -1447,11 +1652,11 @@ function renderProductPage(product) {
                                 ${getCompatPreviewHtml(item)}
                                 <div class="product__bottom">
                                     <div class="product__price">${item.price != null ? formatPrice(item.price) : "По запросу"}</div>
-                                    <button class="product__cart" type="button" data-similar-buy="${item.id}">В корзину</button>
+                                    <button class="product__cart" type="button" data-similar-buy="${item.id}" ${sInStock ? "" : "disabled"}>${sInStock ? "В корзину" : "Нет в наличии"}</button>
                                 </div>
                             </div>
-                        </article>
-                    `).join("")}
+                        </article>`;
+                    }).join("")}
                 </div>
             </section>
         ` : ""}
@@ -1461,21 +1666,138 @@ function renderProductPage(product) {
 
 // --- Cart, Checkout & Modals ---
 
-function persistCart() {
-    localStorage.setItem("fuelpartsCart", JSON.stringify(cart));
-    if (supabaseClient && accountUser && !accountHydrating) {
-        const userId = accountUser.id;
-        const items = cart.map(item => ({
+function getSlimCartPayload() {
+    return cart.map(item => {
+        const product = products.find(p => p.id === item.id);
+        const unitPrice = product && product.price != null ? Number(product.price) : (Number(item.cachedPrice) || 0);
+        return {
             id: item.id,
             quantity: item.quantity,
-            name: item.name,
-            article: item.article || "",
-            price: Number(item.price) || 0,
-            image: item.image || ""
-        }));
+            name: String(product?.name || item.name || "").slice(0, 250),
+            article: String(product?.article || item.article || "").slice(0, 100),
+            price: unitPrice,
+            image: sanitizeMediaUrl(product?.image || item.image || "")
+        };
+    });
+}
+
+function resolveCartEntry(cartItem) {
+    const product = products.find(p => p.id === Number(cartItem.id));
+    if (!product) {
+        return {
+            id: Number(cartItem.id),
+            quantity: Number(cartItem.quantity) || 1,
+            name: cartItem.name || `Товар #${cartItem.id}`,
+            article: cartItem.article || "",
+            image: sanitizeMediaUrl(cartItem.image) || PRODUCT_FALLBACK_SVG,
+            price: cartItem.cachedPrice ?? null,
+            available: !catalogLoaded,
+            priceChanged: false,
+            issueReason: catalogLoaded ? "Товар больше не найден в каталоге" : ""
+        };
+    }
+    const inStock = product.stock > 0 && product.isActive !== false;
+    const hasPrice = product.price != null && product.price > 0;
+    const maxQty = product.trackStock ? product.stock : 99;
+    let issueReason = "";
+    if (product.isActive === false) issueReason = "Снят с продажи";
+    else if (!inStock) issueReason = "Нет в наличии";
+    else if (!hasPrice) issueReason = "Цена уточняется у менеджера";
+    else if (product.trackStock && cartItem.quantity > product.stock) issueReason = `Доступно только ${product.stock} шт.`;
+
+    const priceChanged = catalogLoaded && cartItem.cachedPrice != null && product.price != null && Math.abs(cartItem.cachedPrice - product.price) > 0.01;
+    return {
+        id: product.id,
+        quantity: Number(cartItem.quantity) || 1,
+        name: product.name,
+        article: product.article || "",
+        image: sanitizeMediaUrl(product.image) || PRODUCT_FALLBACK_SVG,
+        price: product.price,
+        maxQty,
+        stock: product.stock,
+        trackStock: product.trackStock,
+        available: inStock && hasPrice && (!product.trackStock || cartItem.quantity <= product.stock),
+        priceChanged,
+        issueReason
+    };
+}
+
+function addToCart(productId, qtyToAdd = 1, openDrawerAfter = true) {
+    const product = products.find(item => item.id === Number(productId));
+    if (!product) return false;
+    if (product.isActive === false || product.stock <= 0) {
+        showToast("Товар временно отсутствует в наличии");
+        return false;
+    }
+    if (product.price == null || product.price <= 0) {
+        showToast("Цена этого товара уточняется у менеджера");
+        return false;
+    }
+    const maxAllowed = product.trackStock ? Math.min(99, product.stock) : 99;
+    const existing = cart.find(item => item.id === product.id);
+    const nextQty = (existing ? existing.quantity : 0) + qtyToAdd;
+    if (nextQty > maxAllowed) {
+        showToast(`Доступное максимальное количество: ${maxAllowed} шт.`);
+        return false;
+    }
+    if (existing) {
+        existing.quantity = nextQty;
+        existing.cachedPrice = product.price;
+        existing.name = product.name;
+        existing.article = product.article || "";
+        existing.image = product.image || "";
+    } else {
+        cart.push({
+            id: product.id,
+            quantity: Math.max(1, Math.min(maxAllowed, qtyToAdd)),
+            cachedPrice: product.price,
+            name: product.name,
+            article: product.article || "",
+            image: product.image || ""
+        });
+    }
+    clearCheckoutIdempotencyKey();
+    renderCart();
+    const cartAction = document.getElementById("cartButton");
+    cartAction.classList.remove("bump");
+    void cartAction.offsetWidth;
+    cartAction.classList.add("bump");
+    if (openDrawerAfter) openCart();
+    else showToast("Добавлено в корзину");
+    return true;
+}
+
+function updateCartItemQuantity(productId, delta) {
+    const entry = cart.find(item => item.id === Number(productId));
+    if (!entry) return;
+    const resolved = resolveCartEntry(entry);
+    const maxAllowed = resolved.maxQty || 99;
+    const nextQty = entry.quantity + delta;
+    if (nextQty <= 0) {
+        cart = cart.filter(item => item.id !== Number(productId));
+        clearCheckoutIdempotencyKey();
+        renderCart();
+        return;
+    }
+    if (delta > 0 && nextQty > maxAllowed) {
+        showToast(`Максимум доступно: ${maxAllowed} шт.`);
+        return;
+    }
+    entry.quantity = Math.min(99, nextQty);
+    clearCheckoutIdempotencyKey();
+    renderCart();
+}
+
+function persistCart() {
+    const slim = getSlimCartPayload();
+    try {
+        localStorage.setItem("fuelpartsCart", JSON.stringify(slim));
+    } catch (_) {}
+    if (supabaseClient && accountUser && !accountHydrating) {
+        const userId = accountUser.id;
         queueAccountWrite(async () => {
             const { error } = await supabaseClient.from("saved_carts").upsert(
-                { user_id: userId, items },
+                { user_id: userId, items: slim },
                 { onConflict: "user_id" }
             );
             if (error) throw error;
@@ -1484,9 +1806,10 @@ function persistCart() {
 }
 
 function persistFavorites() {
-    localStorage.setItem("fuelpartsFavorites", JSON.stringify([...favorites]));
+    try {
+        localStorage.setItem("fuelpartsFavorites", JSON.stringify([...favorites]));
+    } catch (_) {}
     if (supabaseClient && accountUser && !accountHydrating) {
-        const userId = accountUser.id;
         const productIds = [...favorites];
         queueAccountWrite(async () => {
             const { error } = await supabaseClient.rpc("replace_my_favorites", {
@@ -1497,17 +1820,43 @@ function persistFavorites() {
     }
 }
 
-function renderCart() {
-    persistCart();
-    const count = cart.reduce((sum, item) => sum + item.quantity, 0);
+function renderCart(skipPersist = false) {
+    if (!skipPersist) persistCart();
+    const resolvedItems = cart.map(resolveCartEntry);
+    const count = resolvedItems.reduce((sum, item) => sum + item.quantity, 0);
     document.getElementById("cartCount").textContent = count;
     document.getElementById("cartTitleCount").textContent = `(${count})`;
     document.getElementById("clearCartButton").disabled = cart.length === 0;
-    const total = cart.reduce((sum, item) => sum + (item.price || 0) * item.quantity, 0);
+
+    const total = resolvedItems.reduce((sum, item) => sum + (item.price || 0) * item.quantity, 0);
     document.getElementById("cartTotal").textContent = formatPrice(total);
 
+    const hasIssues = resolvedItems.some(item => !item.available);
+    const anyPriceChanged = resolvedItems.some(item => item.priceChanged);
+    const checkoutBtn = document.getElementById("checkoutButton");
+    if (checkoutBtn) {
+        checkoutBtn.disabled = cart.length === 0 || hasIssues;
+    }
+
+    const alertsBox = document.getElementById("cartAlerts");
+    if (alertsBox) {
+        if (hasIssues) {
+            alertsBox.hidden = false;
+            alertsBox.innerHTML = `
+                <span>Некоторые товары в корзине недоступны или превышают остаток.</span>
+                <button type="button" id="removeUnavailableCartBtn">Убрать недоступные</button>
+            `;
+        } else if (anyPriceChanged) {
+            alertsBox.hidden = false;
+            alertsBox.innerHTML = `<span>Цены в корзине обновлены согласно актуальному каталогу.</span>`;
+        } else {
+            alertsBox.hidden = true;
+            alertsBox.innerHTML = "";
+        }
+    }
+
     const cartItems = document.getElementById("cartItems");
-    if (!cart.length) {
+    if (!resolvedItems.length) {
         cartItems.innerHTML = `<div class="cart-empty">
             <svg class="cart-empty__icon" width="58" height="58" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                 <path d="M3 4h2l2.4 10.2a2 2 0 0 0 2 1.6h7.7a2 2 0 0 0 2-1.6L20.5 8H6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -1518,14 +1867,22 @@ function renderCart() {
         </div>`;
         return;
     }
-    cartItems.innerHTML = cart.map(item => `
-        <div class="cart-item">
+    cartItems.innerHTML = resolvedItems.map(item => `
+        <div class="cart-item${item.available ? "" : " cart-item--issue"}">
             <div class="cart-item__thumb">
-                <img class="cart-item__photo" src="${escapeHtml(item.image)}" alt="${escapeHtml(item.name)}">
+                <img class="cart-item__photo" src="${escapeHtml(item.image)}" alt="${escapeHtml(item.name)}" onerror="window.fuelpartsImgError(this)">
             </div>
-            <div>
+            <div class="cart-item__meta">
                 <h4>${escapeHtml(item.name)}</h4>
-                <strong>${item.price != null ? formatPrice(item.price) : "По запросу"} × ${item.quantity}</strong>
+                ${item.article ? `<span class="cart-item__sku">Арт: ${escapeHtml(item.article)}</span>` : ""}
+                <strong>${item.price != null ? formatPrice(item.price * item.quantity) : "По запросу"}</strong>
+                ${item.available && item.trackStock === false ? `<span class="cart-item__pending">Наличие подтвердит менеджер</span>` : ""}
+                ${item.issueReason ? `<span class="cart-item__warning">⚠ ${escapeHtml(item.issueReason)}</span>` : ""}
+                <div class="cart-item__qty">
+                    <button type="button" data-cart-dec="${item.id}" aria-label="Уменьшить количество">−</button>
+                    <span>${item.quantity}</span>
+                    <button type="button" data-cart-inc="${item.id}" aria-label="Увеличить количество">+</button>
+                </div>
             </div>
             <button class="cart-item__remove" type="button" data-remove="${item.id}" aria-label="Удалить">×</button>
         </div>
@@ -1533,6 +1890,7 @@ function renderCart() {
 }
 
 function openCart() {
+    renderCart(true);
     document.getElementById("cartPanel").classList.add("open");
     document.getElementById("cartOverlay").classList.add("open");
     document.body.classList.add("modal-open");
@@ -1552,7 +1910,31 @@ function showToast(message) {
     toast.textContent = message;
     toast.classList.add("show");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toast.classList.remove("show"), 2400);
+    toastTimer = setTimeout(() => toast.classList.remove("show"), 2600);
+}
+
+function showCheckoutError(message) {
+    const el = document.getElementById("checkoutError");
+    if (!el) return;
+    if (!message) {
+        el.hidden = true;
+        el.textContent = "";
+    } else {
+        el.hidden = false;
+        el.textContent = message;
+    }
+}
+
+function updateCheckoutDeliveryUI() {
+    const deliverySelect = document.getElementById("checkoutDelivery");
+    const addressInput = document.getElementById("checkoutAddress");
+    const addressField = document.getElementById("checkoutAddressField");
+    if (!deliverySelect || !addressInput || !addressField) return;
+    const isPickup = deliverySelect.value === "Самовывоз";
+    addressInput.required = !isPickup;
+    addressInput.placeholder = isPickup
+        ? "Необязательно — адрес точки самовывоза уточнит менеджер"
+        : "Город, улица, дом, кв.";
 }
 
 function openCheckout() {
@@ -1560,13 +1942,51 @@ function openCheckout() {
         showToast("Корзина пуста");
         return;
     }
+    const resolvedItems = cart.map(resolveCartEntry);
+    const badItem = resolvedItems.find(item => !item.available);
+    if (badItem) {
+        showToast(badItem.issueReason || "Проверьте наличие товаров в корзине");
+        openCart();
+        return;
+    }
     if (!supabaseClient || !accountUser) {
-        showToast("Войдите в аккаунт, чтобы отправить заявку");
+        try { sessionStorage.setItem("fuelpartsPendingCheckout", "1"); } catch (_) {}
+        showToast("Войдите в аккаунт для оформления заказа");
         openAccountModal();
         return;
     }
-    const total = cart.reduce((sum, item) => sum + (item.price || 0) * item.quantity, 0);
+    try { sessionStorage.removeItem("fuelpartsPendingCheckout"); } catch (_) {}
+
+    getCheckoutIdempotencyKey();
+    showCheckoutError("");
+
+    const summaryEl = document.getElementById("checkoutItemsSummary");
+    if (summaryEl) {
+        summaryEl.innerHTML = resolvedItems.map(item => `
+            <div class="checkout-summary__row">
+                <span>${escapeHtml(item.name)} × ${item.quantity}</span>
+                <b>${formatPrice(item.price * item.quantity)}</b>
+            </div>
+        `).join("");
+    }
+    const total = resolvedItems.reduce((sum, item) => sum + (item.price || 0) * item.quantity, 0);
     document.getElementById("checkoutTotal").textContent = formatPrice(total);
+
+    const nameInput = document.getElementById("checkoutName");
+    const phoneInput = document.getElementById("checkoutPhone");
+    const addressInput = document.getElementById("checkoutAddress");
+    const latestOrder = accountOrders[0];
+    if (nameInput && !nameInput.value.trim()) {
+        nameInput.value = accountProfile.display_name || accountUser.user_metadata?.full_name || accountUser.user_metadata?.name || "";
+    }
+    if (phoneInput && !phoneInput.value.trim()) {
+        phoneInput.value = accountProfile.phone || latestOrder?.phone || "";
+    }
+    if (addressInput && !addressInput.value.trim()) {
+        addressInput.value = accountProfile.default_address || "";
+    }
+    updateCheckoutDeliveryUI();
+
     closeCart();
     document.getElementById("checkoutOverlay").classList.add("open");
     document.getElementById("checkoutModal").classList.add("open");
@@ -1576,6 +1996,36 @@ function openCheckout() {
 function closeCheckout() {
     document.getElementById("checkoutOverlay").classList.remove("open");
     document.getElementById("checkoutModal").classList.remove("open");
+    document.body.classList.remove("modal-open");
+}
+
+function openOrderSuccessModal(result) {
+    const orderIdShort = String(result.order_id || "").slice(0, 8).toUpperCase();
+    const details = document.getElementById("orderSuccessDetails");
+    const subtitle = document.getElementById("orderSuccessSubtitle");
+    if (subtitle) {
+        subtitle.textContent = result.deduplicated
+            ? `Заявка №${orderIdShort} уже была создана ранее и сохранена в вашем кабинете.`
+            : `Заказ №${orderIdShort} успешно сохранён. Менеджер свяжется с вами для подтверждения.`;
+    }
+    if (details) {
+        const items = Array.isArray(result.items) ? result.items : [];
+        details.innerHTML = `
+            <div class="order-success-row"><span>Номер заказа:</span><strong>№${escapeHtml(orderIdShort)}</strong></div>
+            <div class="order-success-row"><span>Статус заказа:</span><strong>Заявка получена</strong></div>
+            <div class="order-success-row"><span>Статус оплаты:</span><strong>Ожидает подтверждения</strong></div>
+            <div class="order-success-row"><span>Итого (сервер):</span><strong>${formatPrice(Number(result.total) || 0)}</strong></div>
+            ${items.length ? `<ul class="order-success-items">${items.map(i => `<li>${escapeHtml(i.name)} × ${i.quantity} — ${formatPrice((Number(i.unit_price) || 0) * i.quantity)}</li>`).join("")}</ul>` : ""}
+        `;
+    }
+    document.getElementById("orderSuccessOverlay").classList.add("open");
+    document.getElementById("orderSuccessModal").classList.add("open");
+    document.body.classList.add("modal-open");
+}
+
+function closeOrderSuccessModal() {
+    document.getElementById("orderSuccessOverlay").classList.remove("open");
+    document.getElementById("orderSuccessModal").classList.remove("open");
     document.body.classList.remove("modal-open");
 }
 
@@ -1600,322 +2050,132 @@ function closeProductModal() {
     document.body.classList.remove("modal-open");
 }
 
-// --- Admin Panel (Manual Editing, Bulk Update & JSON/CSV Import-Export) ---
+// --- Load Catalog (Supabase primary + cache + catalog.json fallback) ---
 
-function openAdminModal(tab = "edit", productId = null) {
-    activeAdminTab = tab;
-    if (productId) selectedAdminProductId = productId;
-    else if (!selectedAdminProductId && products.length) selectedAdminProductId = products[0].id;
-
-    document.querySelectorAll(".admin-tab").forEach(btn => {
-        btn.classList.toggle("active", btn.dataset.adminTab === activeAdminTab);
-    });
-    renderAdminBody();
-    document.getElementById("adminOverlay").classList.add("open");
-    document.getElementById("adminModal").classList.add("open");
-    document.body.classList.add("modal-open");
-}
-
-function closeAdminModal() {
-    document.getElementById("adminOverlay").classList.remove("open");
-    document.getElementById("adminModal").classList.remove("open");
-    document.body.classList.remove("modal-open");
-}
-
-function renderAdminCompatRow(c = {}, idx = 0) {
-    return `
-    <div class="admin-compat-row" data-compat-row="${idx}">
-        <input type="text" data-cf="make" value="${escapeHtml(c.make || "")}" placeholder="Марка (BMW)">
-        <input type="text" data-cf="model" value="${escapeHtml(c.model || "")}" placeholder="Модель (5-Series)">
-        <input type="text" data-cf="generation" value="${escapeHtml(c.generation || "")}" placeholder="Поколение (F10)">
-        <input type="number" data-cf="yearFrom" value="${c.yearFrom || ""}" placeholder="Год от">
-        <input type="number" data-cf="yearTo" value="${c.yearTo || ""}" placeholder="Год до">
-        <input type="text" data-cf="bodyType" value="${escapeHtml(c.bodyType || "")}" placeholder="Кузов">
-        <input type="text" data-cf="engineCode" value="${escapeHtml(c.engineCode || "")}" placeholder="Код ДВС (N20)">
-        <input type="text" data-cf="engineVolume" value="${escapeHtml(c.engineVolume || "")}" placeholder="Объём (2.0)">
-        <input type="text" data-cf="fuelType" value="${escapeHtml(c.fuelType || "")}" placeholder="Топливо">
-        <input type="text" data-cf="power" value="${escapeHtml(c.power || "")}" placeholder="Мощность">
-        <input type="text" data-cf="note" value="${escapeHtml(c.note || "")}" placeholder="Примечание">
-        <button type="button" class="admin-remove-row" data-remove-compat-row aria-label="Удалить строку">×</button>
-    </div>`;
-}
-
-function renderAdminBody() {
-    const body = document.getElementById("adminModalBody");
-    if (activeAdminTab === "edit") {
-        const product = products.find(p => p.id === selectedAdminProductId) || products[0];
-        if (!product) {
-            body.innerHTML = "<p>Каталог пуст.</p>";
-            return;
-        }
-        body.innerHTML = `
-            <div class="admin-edit-toolbar">
-                <label>Выберите товар для редактирования:
-                    <select id="adminProductSelect">
-                        ${products.map(p => `<option value="${p.id}" ${p.id === product.id ? "selected" : ""}>[${p.id}] ${escapeHtml(p.name)} (${escapeHtml(p.compatibilityStatus)})</option>`).join("")}
-                    </select>
-                </label>
-            </div>
-            <form id="adminEditForm" class="admin-form">
-                <div class="admin-form-grid">
-                    <label>Название запчасти<input type="text" name="name" value="${escapeHtml(product.name)}" required></label>
-                    <label>Производитель<input type="text" name="brand" value="${escapeHtml(product.brand)}"></label>
-                    <label>Артикул<input type="text" name="article" value="${escapeHtml(product.article)}"></label>
-                    <label>Цена (₸)<input type="number" name="price" min="0" value="${product.price ?? ""}"></label>
-                    <label>Раздел каталога
-                        <select name="category">
-                            <option value="pumps" ${product.category === "pumps" ? "selected" : ""}>Топливные насосы (pumps)</option>
-                            <option value="sensors" ${product.category === "sensors" ? "selected" : ""}>Датчики кислорода (sensors)</option>
-                            <option value="ignition" ${product.category === "ignition" ? "selected" : ""}>Свечные провода (ignition)</option>
-                            <option value="accessories" ${product.category === "accessories" ? "selected" : ""}>Фильтры и аксессуары (accessories)</option>
-                        </select>
-                    </label>
-                    <label>Категория детали<input type="text" name="partCategory" value="${escapeHtml(product.partCategory)}"></label>
-                    <label>Оригинал / Аналог
-                        <select name="isOriginal">
-                            <option value="Оригинал" ${product.isOriginal === "Оригинал" ? "selected" : ""}>Оригинал</option>
-                            <option value="Оригинал / OEM-поставщик" ${product.isOriginal === "Оригинал / OEM-поставщик" ? "selected" : ""}>Оригинал / OEM-поставщик</option>
-                            <option value="Аналог" ${product.isOriginal === "Аналог" ? "selected" : ""}>Аналог</option>
-                            <option value="Требует проверки" ${product.isOriginal === "Требует проверки" ? "selected" : ""}>Требует проверки</option>
-                        </select>
-                    </label>
-                    <label>Статус совместимости
-                        <select name="compatibilityStatus">
-                            <option value="Подтверждено" ${product.compatibilityStatus === "Подтверждено" ? "selected" : ""}>Подтверждено</option>
-                            <option value="Универсальный" ${product.compatibilityStatus === "Универсальный" ? "selected" : ""}>Универсальный</option>
-                            <option value="Требует проверки" ${product.compatibilityStatus === "Требует проверки" ? "selected" : ""}>Требует проверки</option>
-                        </select>
-                    </label>
-                    <label>OEM-номера (через запятую)<input type="text" name="oemNumbers" value="${escapeHtml((product.oemNumbers || []).join(", "))}"></label>
-                    <label>Аналоги и альтернативы (через запятую)<input type="text" name="analogNumbers" value="${escapeHtml((product.analogNumbers || []).join(", "))}"></label>
-                </div>
-                <label>Описание<textarea name="description" rows="2">${escapeHtml(product.description)}</textarea></label>
-
-                <div class="admin-compat-section">
-                    <div class="admin-compat-section__head">
-                        <h3>Совместимость с автомобилями</h3>
-                        <button type="button" id="adminAddCompatRow" class="admin-btn-secondary">+ Добавить автомобиль</button>
-                    </div>
-                    <div id="adminCompatRows">
-                        ${(product.compatibility || []).map((c, idx) => renderAdminCompatRow(c, idx)).join("")}
-                    </div>
-                </div>
-                <div class="admin-form-actions">
-                    <button type="submit" class="admin-btn-primary">Сохранить изменения</button>
-                </div>
-            </form>
-        `;
-        return;
-    }
-
-    if (activeAdminTab === "bulk") {
-        const filterText = (document.getElementById("bulkSearchInput")?.value || "").trim().toLowerCase();
-        const statusFilter = document.getElementById("bulkStatusFilter")?.value || "all";
-        const matched = products.filter(p => {
-            if (statusFilter !== "all" && p.compatibilityStatus !== statusFilter) return false;
-            if (!filterText) return true;
-            return (p._search?.rawText || p.name.toLowerCase()).includes(filterText);
-        });
-
-        body.innerHTML = `
-            <div class="admin-bulk-controls">
-                <input type="search" id="bulkSearchInput" value="${escapeHtml(filterText)}" placeholder="Фильтр товаров по названию, бренду, артикулу...">
-                <select id="bulkStatusFilter">
-                    <option value="all" ${statusFilter === "all" ? "selected" : ""}>Все статусы (${products.length})</option>
-                    <option value="Требует проверки" ${statusFilter === "Требует проверки" ? "selected" : ""}>Требует проверки</option>
-                    <option value="Подтверждено" ${statusFilter === "Подтверждено" ? "selected" : ""}>Подтверждено</option>
-                </select>
-                <button type="button" id="bulkSelectAllBtn" class="admin-btn-secondary">Выбрать все (${matched.length})</button>
-                <button type="button" id="bulkClearSelBtn" class="admin-btn-secondary">Снять выбор</button>
-            </div>
-            <div class="admin-bulk-list">
-                ${matched.slice(0, 80).map(p => `
-                    <label class="admin-bulk-item">
-                        <input type="checkbox" data-bulk-id="${p.id}" ${bulkSelectedIds.has(p.id) ? "checked" : ""}>
-                        <span><strong>${escapeHtml(p.name)}</strong> <small>${escapeHtml(p.brand)} • ${escapeHtml(p.article || p.id)} • ${escapeHtml(p.compatibilityStatus)}</small></span>
-                    </label>
-                `).join("")}
-                ${matched.length > 80 ? `<div class="admin-bulk-more">Показаны первые 80 из ${matched.length}. Уточните поиск или нажмите «Выбрать все».</div>` : ""}
-            </div>
-            <form id="adminBulkApplyForm" class="admin-bulk-apply">
-                <h3>Применить ко всем выбранным (<span id="bulkSelectedCount">${bulkSelectedIds.size}</span>)</h3>
-                <div class="admin-form-grid">
-                    <label>Категория детали (оставить пустым — не менять)<input type="text" name="partCategory" placeholder="Напр. Топливные фильтры"></label>
-                    <label>Оригинал / Аналог
-                        <select name="isOriginal">
-                            <option value="">— Не менять —</option>
-                            <option value="Оригинал">Оригинал</option>
-                            <option value="Оригинал / OEM-поставщик">Оригинал / OEM-поставщик</option>
-                            <option value="Аналог">Аналог</option>
-                            <option value="Требует проверки">Требует проверки</option>
-                        </select>
-                    </label>
-                    <label>Статус совместимости
-                        <select name="compatibilityStatus">
-                            <option value="">— Не менять —</option>
-                            <option value="Подтверждено">Подтверждено</option>
-                            <option value="Универсальный">Универсальный</option>
-                            <option value="Требует проверки">Требует проверки</option>
-                        </select>
-                    </label>
-                    <label>Производитель (не менять — пусто)<input type="text" name="brand" placeholder="Напр. Bosch"></label>
-                </div>
-                <div class="admin-form-grid">
-                    <label>Добавить совместимость — Марка<input type="text" name="addMake" placeholder="Напр. Mercedes-Benz"></label>
-                    <label>Модель<input type="text" name="addModel" placeholder="Напр. E-Class"></label>
-                    <label>Поколение<input type="text" name="addGeneration" placeholder="Напр. W213"></label>
-                    <label>Годы (от–до)<input type="text" name="addYears" placeholder="Напр. 2016-2020"></label>
-                </div>
-                <button type="submit" class="admin-btn-primary">Применить массовое обновление</button>
-            </form>
-        `;
-        return;
-    }
-
-    // Tab: Import / Export
-    body.innerHTML = `
-        <div class="admin-import-box">
-            <h3>Массовый импорт / обновление из JSON или CSV</h3>
-            <p>Безопасное обновление: режим «Обновить и добавить» сохраняет существующие товары и обновляет поля совпадающих по ID или артикулу.</p>
-            <div class="admin-import-controls">
-                <select id="importModeSelect">
-                    <option value="merge">Обновить существующие и добавить новые (рекомендуется)</option>
-                    <option value="replace">Полностью заменить текущий каталог</option>
-                </select>
-                <input type="file" id="catalogFileInput" accept=".json,.csv">
-            </div>
-        </div>
-        <div class="admin-export-box">
-            <h3>Экспорт и резервное копирование</h3>
-            <div class="admin-export-actions">
-                <button type="button" id="exportJsonBtn" class="admin-btn-primary">Скачать catalog.json (${products.length} товаров)</button>
-                <button type="button" id="exportCsvBtn" class="admin-btn-secondary">Скачать таблицу CSV</button>
-                <button type="button" id="resetServerCatalogBtn" class="admin-btn-danger">Сбросить ручные правки к исходному catalog.json</button>
-            </div>
-        </div>
-    `;
-}
-
-// --- CSV / JSON Import & Export ---
-
-function parseCsv(text) {
-    const rows = [];
-    let row = [], value = "", quoted = false;
-    for (let i = 0; i < text.length; i++) {
-        const char = text[i];
-        if (char === '"') {
-            if (quoted && text[i + 1] === '"') { value += '"'; i++; }
-            else quoted = !quoted;
-        } else if (char === "," && !quoted) {
-            row.push(value.trim()); value = "";
-        } else if ((char === "\n" || char === "\r") && !quoted) {
-            if (char === "\r" && text[i + 1] === "\n") i++;
-            row.push(value.trim());
-            if (row.some(cell => cell)) rows.push(row);
-            row = []; value = "";
-        } else {
-            value += char;
-        }
-    }
-    row.push(value.trim());
-    if (row.some(cell => cell)) rows.push(row);
-    if (!rows.length) return [];
-    const headers = rows.shift().map(h => h.trim().toLowerCase());
-    return rows.map(values => {
-        const item = {};
-        headers.forEach((h, idx) => { item[h] = values[idx] || ""; });
-        return item;
-    });
-}
-
-async function importCatalogFile(file, mode = "merge") {
+function readCachedCatalog() {
     try {
-        const text = await file.text();
-        let items;
-        if (file.name.toLowerCase().endsWith(".json")) {
-            const parsed = JSON.parse(text);
-            items = Array.isArray(parsed) ? parsed : (parsed.products || []);
-        } else {
-            items = parseCsv(text);
-        }
-        if (!items.length) throw new Error("empty");
-
-        const incoming = normalizeCatalog(items);
-        if (mode === "replace") {
-            products = incoming;
-        } else {
-            const byId = new Map(products.map(p => [p.id, p]));
-            const byArt = new Map(products.filter(p => p.article).map(p => [normalizeCode(p.article), p]));
-            incoming.forEach(inc => {
-                const existing = byId.get(inc.id) || (inc.article ? byArt.get(normalizeCode(inc.article)) : null);
-                if (existing) {
-                    const merged = normalizeProduct({
-                        ...existing,
-                        ...inc,
-                        id: existing.id,
-                        compatibility: inc.compatibility?.length ? inc.compatibility : existing.compatibility,
-                        oemNumbers: inc.oemNumbers?.length ? inc.oemNumbers : existing.oemNumbers,
-                        analogNumbers: inc.analogNumbers?.length ? inc.analogNumbers : existing.analogNumbers
-                    });
-                    byId.set(existing.id, merged);
-                } else {
-                    byId.set(inc.id, inc);
-                }
-            });
-            products = [...byId.values()];
-        }
-
-        persistCatalogToLocal();
-        populateAllFilters();
-        renderProducts(getVisibleProducts());
-        observeProducts();
-        showToast(`Обновлено. Всего товаров: ${products.length}`);
-        renderAdminBody();
+        const raw = localStorage.getItem(CATALOG_CACHE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || !Array.isArray(parsed.items) || !parsed.items.length) return null;
+        return parsed;
     } catch (_) {
-        showToast("Не удалось импортировать файл");
+        return null;
     }
 }
 
-function downloadBlob(content, filename, mime) {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+function writeCachedCatalog(items, source) {
+    try {
+        const compact = items.map(({ _search, specifications, ...rest }) => ({
+            ...rest,
+            specifications: (specifications || []).slice(0, 20)
+        }));
+        localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({
+            ts: Date.now(),
+            source,
+            items: compact
+        }));
+    } catch (_) {}
 }
 
-// --- Load Catalog ---
+async function fetchCatalogFromSupabase() {
+    if (!supabaseClient) return null;
+    const { data, error } = await supabaseClient
+        .from("products")
+        .select("id,schema_version,name,part_name,brand,price,category,part_category,article,oem_numbers,analog_numbers,is_original,compatibility_status,compatibility,badge,image,gallery,description,specifications,stock,track_stock,is_active,rating,reviews,kaspi_url,seo")
+        .eq("is_active", true)
+        .order("id", { ascending: true })
+        .range(0, 999);
+    if (error) throw error;
+    if (!Array.isArray(data) || !data.length) return [];
+    return data.map(mapDbProductRow).filter(Boolean);
+}
 
-async function loadCatalog() {
-    const imported = localStorage.getItem("fuelpartsCatalogImported") === "true";
-    if (imported) {
-        const saved = localStorage.getItem("fuelpartsCatalog");
-        if (saved) {
-            try {
-                products = normalizeCatalog(JSON.parse(saved));
-            } catch (_) {}
-        }
-    } else {
-        try {
-            const response = await fetch("catalog.json", { cache: "no-store" });
-            if (response.ok) {
-                const catalog = await response.json();
-                products = normalizeCatalog(catalog);
-            } else {
-                products = normalizeCatalog(fallbackProducts);
+async function fetchCatalogFromStaticJson() {
+    const response = await fetch("catalog.json", { cache: "default" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.json();
+}
+
+function applyLoadedCatalog(rawItems, source) {
+    products = normalizeCatalog(rawItems);
+    catalogLoaded = true;
+    catalogSource = source;
+    lastCatalogRefreshAt = Date.now();
+    // Re-sync cached prices & availability in cart
+    let changed = false;
+    cart.forEach(item => {
+        const p = products.find(candidate => candidate.id === item.id);
+        if (p) {
+            if (item.name !== p.name || item.image !== p.image) {
+                item.name = p.name;
+                item.image = p.image || "";
+                changed = true;
             }
-        } catch (_) {
-            products = normalizeCatalog(fallbackProducts);
         }
+    });
+    if (changed) renderCart(true);
+    else {
+        const count = cart.reduce((sum, item) => sum + item.quantity, 0);
+        document.getElementById("cartCount").textContent = count;
     }
+    if (accountUser) renderAccountDashboard();
     populateAllFilters();
     renderProducts(getVisibleProducts());
     observeProducts();
     routeFromUrl();
+}
+
+async function loadCatalog(options = {}) {
+    const { forceRemote = false, quiet = false } = options;
+    const cached = readCachedCatalog();
+
+    if (!quiet && cached && !catalogLoaded) {
+        applyLoadedCatalog(cached.items, `${cached.source}-cache`);
+    } else if (!quiet && !catalogLoaded) {
+        renderCatalogSkeletons(8);
+    }
+
+    const cacheFresh = cached && (Date.now() - cached.ts) < CATALOG_CACHE_TTL_MS;
+    if (!forceRemote && cacheFresh && supabaseClient && cached.source === "supabase") {
+        return;
+    }
+
+    let remoteItems = null;
+    let remoteSource = "";
+    try {
+        if (supabaseClient) {
+            const dbItems = await fetchCatalogFromSupabase();
+            if (Array.isArray(dbItems) && dbItems.length > 0) {
+                remoteItems = dbItems;
+                remoteSource = "supabase";
+            }
+        }
+    } catch (err) {
+        console.warn("Supabase catalog unavailable, trying static catalog.json", err);
+    }
+
+    if (!remoteItems) {
+        try {
+            const jsonItems = await fetchCatalogFromStaticJson();
+            if (Array.isArray(jsonItems) && jsonItems.length > 0) {
+                remoteItems = jsonItems;
+                remoteSource = "json";
+            }
+        } catch (err) {
+            console.warn("Failed to load catalog.json", err);
+        }
+    }
+
+    if (remoteItems && remoteItems.length > 0) {
+        writeCachedCatalog(remoteItems, remoteSource);
+        applyLoadedCatalog(remoteItems, remoteSource);
+    } else if (!catalogLoaded && cached?.items?.length) {
+        applyLoadedCatalog(cached.items, "offline-cache");
+        showToast("Показана сохранённая копия каталога (офлайн)");
+    } else if (!catalogLoaded) {
+        renderCatalogError("Проверьте интернет-соединение");
+    }
 }
 
 function observeProducts() {
@@ -1981,12 +2241,14 @@ document.getElementById("searchForm").addEventListener("submit", event => {
     document.getElementById("catalog").scrollIntoView({ behavior: "smooth" });
 });
 
-document.getElementById("searchInput").addEventListener("input", () => {
+const handleSearchInputDebounced = debounce(() => {
     catalogCurrentPage = 1;
     renderSearchSuggestions();
     renderProducts(getVisibleProducts());
     observeProducts();
-});
+}, 150);
+
+document.getElementById("searchInput").addEventListener("input", handleSearchInputDebounced);
 
 document.getElementById("searchInput").addEventListener("focus", () => {
     if (document.getElementById("searchInput").value.trim().length >= 2) {
@@ -2046,8 +2308,41 @@ document.getElementById("pickerModel").addEventListener("change", updatePickerYe
 document.getElementById("pickerYear").addEventListener("change", updatePickerEngines);
 document.getElementById("pickerApply").addEventListener("click", () => applyVehiclePicker(true));
 document.getElementById("pickerReset").addEventListener("click", resetVehiclePicker);
-document.getElementById("activeVehicleBanner").addEventListener("click", event => {
-    if (event.target.closest("#bannerResetVehicle")) resetVehiclePicker();
+document.getElementById("activeVehicleBanner").addEventListener("click", async event => {
+    if (event.target.closest("#bannerResetVehicle")) {
+        resetVehiclePicker();
+        return;
+    }
+    if (event.target.closest("#bannerSaveVehicle")) {
+        if (!accountUser || !supabaseClient) {
+            showToast("Войдите в аккаунт, чтобы сохранить автомобиль");
+            openAccountModal();
+            return;
+        }
+        const make = document.getElementById("pickerMake").value.trim();
+        const model = document.getElementById("pickerModel").value.trim() || "Все модели";
+        const yearVal = document.getElementById("pickerYear").value.trim();
+        const engine = document.getElementById("pickerEngine").value.trim();
+        if (!make) return;
+        try {
+            const { data: vehicle, error } = await supabaseClient.from("saved_vehicles")
+                .insert({
+                    user_id: accountUser.id,
+                    make,
+                    model,
+                    year: yearVal ? Number(yearVal) : null,
+                    engine
+                })
+                .select("id,make,model,year,engine,created_at")
+                .single();
+            if (error) throw error;
+            savedVehicles.unshift(vehicle);
+            renderAccountDashboard();
+            showToast("Автомобиль сохранён в гараж");
+        } catch (err) {
+            showToast(`Не удалось сохранить авто: ${err.message || ""}`.trim());
+        }
+    }
 });
 
 // Catalog Filters listeners
@@ -2066,12 +2361,14 @@ document.getElementById("makeFilter").addEventListener("change", event => {
     });
 });
 
+const handleTextFilterDebounced = debounce(() => {
+    catalogCurrentPage = 1;
+    renderProducts(getVisibleProducts());
+    observeProducts();
+}, 180);
+
 ["yearFilter", "priceMin", "priceMax", "vehicleFilter"].forEach(id => {
-    document.getElementById(id).addEventListener("input", () => {
-        catalogCurrentPage = 1;
-        renderProducts(getVisibleProducts());
-        observeProducts();
-    });
+    document.getElementById(id).addEventListener("input", handleTextFilterDebounced);
 });
 
 document.getElementById("activeFilterChips").addEventListener("click", event => {
@@ -2118,7 +2415,22 @@ document.getElementById("pagination").addEventListener("click", event => {
     document.getElementById("catalog").scrollIntoView({ behavior: "smooth", block: "start" });
 });
 
+function toggleFavoriteProduct(id) {
+    const numId = Number(id);
+    if (!Number.isSafeInteger(numId) || numId < 1) return;
+    if (favorites.has(numId)) favorites.delete(numId);
+    else favorites.add(numId);
+    persistFavorites();
+    document.getElementById("favoriteIcon").textContent = favorites.size ? "♥" : "♡";
+    showToast(favorites.has(numId) ? "Добавлено в избранное" : "Удалено из избранного");
+    renderAccountDashboard();
+}
+
 document.getElementById("products").addEventListener("click", event => {
+    if (event.target.closest("#retryLoadCatalog")) {
+        loadCatalog({ forceRemote: true });
+        return;
+    }
     if (event.target.closest("#emptyResetCatalog")) {
         resetCatalogFilters();
         return;
@@ -2133,31 +2445,15 @@ document.getElementById("products").addEventListener("click", event => {
 
     const favoriteButton = event.target.closest("[data-favorite]");
     if (favoriteButton) {
-        const id = Number(favoriteButton.dataset.favorite);
-        if (favorites.has(id)) favorites.delete(id);
-        else favorites.add(id);
-        persistFavorites();
+        toggleFavoriteProduct(favoriteButton.dataset.favorite);
         renderProducts(getVisibleProducts());
         observeProducts();
-        showToast(favorites.has(id) ? "Добавлено в избранное" : "Удалено из избранного");
-        document.getElementById("favoriteIcon").textContent = favorites.size ? "♥" : "♡";
-        renderAccountDashboard();
         return;
     }
 
     const cartButton = event.target.closest(".product__cart");
     if (cartButton) {
-        const product = products.find(item => item.id === Number(cartButton.dataset.id));
-        if (!product) return;
-        const existing = cart.find(item => item.id === product.id);
-        if (existing) existing.quantity += 1;
-        else cart.push({ ...product, quantity: 1 });
-        renderCart();
-        const cartAction = document.getElementById("cartButton");
-        cartAction.classList.remove("bump");
-        void cartAction.offsetWidth;
-        cartAction.classList.add("bump");
-        openCart();
+        addToCart(Number(cartButton.dataset.id), 1, true);
         return;
     }
 
@@ -2170,6 +2466,17 @@ document.getElementById("productPageContent").addEventListener("click", event =>
     if (event.target.closest("[data-back-catalog]")) {
         event.preventDefault();
         backToCatalog();
+        return;
+    }
+
+    const detailFav = event.target.closest("[data-detail-fav]");
+    if (detailFav) {
+        const id = Number(detailFav.dataset.detailFav);
+        toggleFavoriteProduct(id);
+        const isFav = favorites.has(id);
+        detailFav.classList.toggle("active", isFav);
+        detailFav.textContent = isFav ? "♥ В избранном" : "♡ В избранное";
+        renderProducts(getVisibleProducts());
         return;
     }
 
@@ -2215,33 +2522,25 @@ document.getElementById("productPageContent").addEventListener("click", event =>
     const plus = event.target.closest("[data-quantity-plus]");
     if (plus) {
         const output = document.getElementById("productQuantity");
-        output.textContent = Math.min(99, Number(output.textContent) + 1);
+        const control = plus.closest(".quantity-control");
+        const maxQty = Number(control?.dataset.maxQty) || 99;
+        output.textContent = Math.min(maxQty, Number(output.textContent) + 1);
         return;
     }
 
     const addButton = event.target.closest("[data-detail-add]");
     if (addButton) {
-        const product = products.find(item => item.id === Number(addButton.dataset.detailAdd));
-        if (!product) return;
-        const quantity = Number(document.getElementById("productQuantity").textContent);
-        const existing = cart.find(item => item.id === product.id);
-        if (existing) existing.quantity += quantity;
-        else cart.push({ ...product, quantity });
-        renderCart();
-        openCart();
+        const quantity = Number(document.getElementById("productQuantity").textContent) || 1;
+        addToCart(Number(addButton.dataset.detailAdd), quantity, true);
         return;
     }
 
     const buyButton = event.target.closest("[data-detail-buy]");
     if (buyButton) {
-        const product = products.find(item => item.id === Number(buyButton.dataset.detailBuy));
-        if (!product) return;
-        const quantity = Number(document.getElementById("productQuantity").textContent);
-        const existing = cart.find(item => item.id === product.id);
-        if (existing) existing.quantity += quantity;
-        else cart.push({ ...product, quantity });
-        renderCart();
-        openCheckout();
+        const quantity = Number(document.getElementById("productQuantity").textContent) || 1;
+        if (addToCart(Number(buyButton.dataset.detailBuy), quantity, false)) {
+            openCheckout();
+        }
         return;
     }
 
@@ -2271,225 +2570,7 @@ document.getElementById("productPageContent").addEventListener("click", event =>
 
     const similarBuy = event.target.closest("[data-similar-buy]");
     if (similarBuy) {
-        const product = products.find(item => item.id === Number(similarBuy.dataset.similarBuy));
-        if (!product) return;
-        const existing = cart.find(item => item.id === product.id);
-        if (existing) existing.quantity += 1;
-        else cart.push({ ...product, quantity: 1 });
-        renderCart();
-        openCart();
-    }
-});
-
-// Admin Modal Listeners
-document.getElementById("openAdminBtn")?.addEventListener("click", () => openAdminModal("edit"));
-document.getElementById("closeAdminModal")?.addEventListener("click", closeAdminModal);
-document.getElementById("adminOverlay")?.addEventListener("click", closeAdminModal);
-
-document.querySelectorAll(".admin-tab").forEach(btn => {
-    btn.addEventListener("click", () => {
-        activeAdminTab = btn.dataset.adminTab;
-        document.querySelectorAll(".admin-tab").forEach(t => t.classList.toggle("active", t === btn));
-        renderAdminBody();
-    });
-});
-
-document.getElementById("adminModalBody")?.addEventListener("change", event => {
-    if (event.target.id === "adminProductSelect") {
-        selectedAdminProductId = Number(event.target.value);
-        renderAdminBody();
-        return;
-    }
-    if (event.target.id === "bulkStatusFilter") {
-        renderAdminBody();
-        return;
-    }
-    const bulkCheck = event.target.closest("[data-bulk-id]");
-    if (bulkCheck) {
-        const id = Number(bulkCheck.dataset.bulkId);
-        if (bulkCheck.checked) bulkSelectedIds.add(id);
-        else bulkSelectedIds.delete(id);
-        const countEl = document.getElementById("bulkSelectedCount");
-        if (countEl) countEl.textContent = bulkSelectedIds.size;
-        return;
-    }
-    if (event.target.id === "catalogFileInput" && event.target.files?.[0]) {
-        const mode = document.getElementById("importModeSelect")?.value || "merge";
-        importCatalogFile(event.target.files[0], mode);
-    }
-});
-
-document.getElementById("adminModalBody")?.addEventListener("input", event => {
-    if (event.target.id === "bulkSearchInput") {
-        const pos = event.target.selectionStart;
-        renderAdminBody();
-        const input = document.getElementById("bulkSearchInput");
-        if (input) {
-            input.focus();
-            input.setSelectionRange(pos, pos);
-        }
-    }
-});
-
-document.getElementById("adminModalBody")?.addEventListener("click", async event => {
-    if (event.target.id === "adminAddCompatRow") {
-        const container = document.getElementById("adminCompatRows");
-        const idx = container.children.length;
-        container.insertAdjacentHTML("beforeend", renderAdminCompatRow({}, idx));
-        return;
-    }
-    const rmBtn = event.target.closest("[data-remove-compat-row]");
-    if (rmBtn) {
-        rmBtn.closest(".admin-compat-row")?.remove();
-        return;
-    }
-    if (event.target.id === "bulkSelectAllBtn") {
-        const filterText = (document.getElementById("bulkSearchInput")?.value || "").trim().toLowerCase();
-        const statusFilter = document.getElementById("bulkStatusFilter")?.value || "all";
-        products.forEach(p => {
-            if (statusFilter !== "all" && p.compatibilityStatus !== statusFilter) return;
-            if (filterText && !(p._search?.rawText || p.name.toLowerCase()).includes(filterText)) return;
-            bulkSelectedIds.add(p.id);
-        });
-        renderAdminBody();
-        return;
-    }
-    if (event.target.id === "bulkClearSelBtn") {
-        bulkSelectedIds.clear();
-        renderAdminBody();
-        return;
-    }
-    if (event.target.id === "exportJsonBtn") {
-        const clean = products.map(({ _search, ...rest }) => rest);
-        downloadBlob(JSON.stringify(clean, null, 2), "catalog.json", "application/json;charset=utf-8");
-        showToast("catalog.json скачан");
-        return;
-    }
-    if (event.target.id === "exportCsvBtn") {
-        const headers = ["id", "name", "brand", "article", "price", "category", "partCategory", "isOriginal", "compatibilityStatus", "oemNumbers", "analogNumbers"];
-        const csvCell = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
-        const rows = [
-            headers.join(","),
-            ...products.map(p => [
-                p.id, p.name, p.brand, p.article, p.price ?? "", p.category, p.partCategory,
-                p.isOriginal, p.compatibilityStatus, (p.oemNumbers || []).join("; "), (p.analogNumbers || []).join("; ")
-            ].map(csvCell).join(","))
-        ];
-        downloadBlob("\uFEFF" + rows.join("\n"), "catalog.csv", "text/csv;charset=utf-8");
-        showToast("catalog.csv скачан");
-        return;
-    }
-    if (event.target.id === "resetServerCatalogBtn") {
-        localStorage.removeItem("fuelpartsCatalog");
-        localStorage.removeItem("fuelpartsCatalogImported");
-        await loadCatalog();
-        showToast("Каталог восстановлен из catalog.json");
-        renderAdminBody();
-    }
-});
-
-document.getElementById("adminModalBody")?.addEventListener("submit", event => {
-    if (event.target.id === "adminEditForm") {
-        event.preventDefault();
-        const fd = new FormData(event.target);
-        const idx = products.findIndex(p => p.id === selectedAdminProductId);
-        if (idx === -1) return;
-
-        const compatRows = [...document.querySelectorAll("#adminCompatRows .admin-compat-row")].map(row => {
-            const get = f => row.querySelector(`[data-cf="${f}"]`)?.value.trim() || "";
-            return normalizeCompatibilityRow({
-                make: get("make"),
-                model: get("model"),
-                generation: get("generation"),
-                yearFrom: get("yearFrom"),
-                yearTo: get("yearTo"),
-                bodyType: get("bodyType"),
-                engineCode: get("engineCode"),
-                engineVolume: get("engineVolume"),
-                fuelType: get("fuelType"),
-                power: get("power"),
-                note: get("note"),
-                verified: true
-            });
-        }).filter(Boolean);
-
-        const updated = normalizeProduct({
-            ...products[idx],
-            name: fd.get("name").trim(),
-            partName: fd.get("name").trim(),
-            brand: fd.get("brand").trim(),
-            article: fd.get("article").trim(),
-            price: fd.get("price") ? Number(fd.get("price")) : null,
-            category: fd.get("category"),
-            partCategory: fd.get("partCategory").trim(),
-            isOriginal: fd.get("isOriginal"),
-            compatibilityStatus: fd.get("compatibilityStatus"),
-            oemNumbers: fd.get("oemNumbers").split(/[,;]+/).map(s => s.trim()).filter(Boolean),
-            analogNumbers: fd.get("analogNumbers").split(/[,;]+/).map(s => s.trim()).filter(Boolean),
-            description: fd.get("description").trim(),
-            compatibility: compatRows
-        });
-
-        products[idx] = updated;
-        persistCatalogToLocal();
-        populateAllFilters();
-        renderProducts(getVisibleProducts());
-        observeProducts();
-        if (!document.getElementById("productPage").hidden) renderProductPage(updated);
-        showToast("Карточка товара обновлена");
-        return;
-    }
-
-    if (event.target.id === "adminBulkApplyForm") {
-        event.preventDefault();
-        if (!bulkSelectedIds.size) {
-            showToast("Выберите хотя бы один товар");
-            return;
-        }
-        const fd = new FormData(event.target);
-        const partCategory = fd.get("partCategory").trim();
-        const isOriginal = fd.get("isOriginal");
-        const compatibilityStatus = fd.get("compatibilityStatus");
-        const brand = fd.get("brand").trim();
-        const addMake = fd.get("addMake").trim();
-        const addModel = fd.get("addModel").trim();
-        const addGeneration = fd.get("addGeneration").trim();
-        const addYears = fd.get("addYears").trim();
-        const yearMatch = /^(\d{4})\s*[-–]\s*(\d{4})$/.exec(addYears);
-        const yearSingle = /^(\d{4})$/.exec(addYears);
-
-        let updatedCount = 0;
-        products = products.map(p => {
-            if (!bulkSelectedIds.has(p.id)) return p;
-            updatedCount++;
-            const compat = [...(p.compatibility || [])];
-            if (addMake || addModel) {
-                const row = normalizeCompatibilityRow({
-                    make: addMake,
-                    model: addModel,
-                    generation: addGeneration,
-                    yearFrom: yearMatch ? Number(yearMatch[1]) : (yearSingle ? Number(yearSingle[1]) : null),
-                    yearTo: yearMatch ? Number(yearMatch[2]) : null,
-                    verified: true
-                });
-                if (row) compat.push(row);
-            }
-            return normalizeProduct({
-                ...p,
-                partCategory: partCategory || p.partCategory,
-                isOriginal: isOriginal || p.isOriginal,
-                compatibilityStatus: compatibilityStatus || (compat.length > p.compatibility.length ? "Подтверждено" : p.compatibilityStatus),
-                brand: brand || p.brand,
-                compatibility: compat
-            });
-        });
-
-        persistCatalogToLocal();
-        populateAllFilters();
-        renderProducts(getVisibleProducts());
-        observeProducts();
-        renderAdminBody();
-        showToast(`Массово обновлено товаров: ${updatedCount}`);
+        addToCart(Number(similarBuy.dataset.similarBuy), 1, true);
     }
 });
 
@@ -2504,12 +2585,20 @@ document.addEventListener("keydown", event => {
         document.body.classList.remove("modal-open");
         return;
     }
-    if (document.getElementById("adminModal")?.classList.contains("open")) {
-        closeAdminModal();
+    if (document.getElementById("orderSuccessModal")?.classList.contains("open")) {
+        closeOrderSuccessModal();
+        return;
+    }
+    if (document.getElementById("checkoutModal").classList.contains("open")) {
+        closeCheckout();
         return;
     }
     if (document.getElementById("clearCartModal").classList.contains("open")) {
         closeClearCartConfirm();
+        return;
+    }
+    if (document.getElementById("cartPanel").classList.contains("open")) {
+        closeCart();
         return;
     }
     if (document.getElementById("productModal").classList.contains("open")) {
@@ -2522,10 +2611,30 @@ document.addEventListener("keydown", event => {
 });
 
 document.getElementById("cartItems").addEventListener("click", event => {
+    const decButton = event.target.closest("[data-cart-dec]");
+    if (decButton) {
+        updateCartItemQuantity(Number(decButton.dataset.cartDec), -1);
+        return;
+    }
+    const incButton = event.target.closest("[data-cart-inc]");
+    if (incButton) {
+        updateCartItemQuantity(Number(incButton.dataset.cartInc), 1);
+        return;
+    }
     const removeButton = event.target.closest("[data-remove]");
     if (!removeButton) return;
     cart = cart.filter(item => item.id !== Number(removeButton.dataset.remove));
+    clearCheckoutIdempotencyKey();
     renderCart();
+});
+
+document.getElementById("cartAlerts")?.addEventListener("click", event => {
+    if (event.target.closest("#removeUnavailableCartBtn")) {
+        cart = cart.filter(item => resolveCartEntry(item).available);
+        clearCheckoutIdempotencyKey();
+        renderCart();
+        showToast("Недоступные позиции удалены из корзины");
+    }
 });
 
 document.getElementById("cartButton").addEventListener("click", openCart);
@@ -2574,6 +2683,7 @@ document.getElementById("clearCartButton").addEventListener("click", () => {
 document.getElementById("cancelClearCart").addEventListener("click", closeClearCartConfirm);
 document.getElementById("confirmClearCart").addEventListener("click", () => {
     cart = [];
+    clearCheckoutIdempotencyKey();
     renderCart();
     closeClearCartConfirm();
     showToast("Корзина очищена");
@@ -2581,10 +2691,19 @@ document.getElementById("confirmClearCart").addEventListener("click", () => {
 document.getElementById("clearCartOverlay").addEventListener("click", closeClearCartConfirm);
 document.getElementById("closeCheckout").addEventListener("click", closeCheckout);
 document.getElementById("checkoutOverlay").addEventListener("click", closeCheckout);
+document.getElementById("checkoutDelivery")?.addEventListener("change", updateCheckoutDeliveryUI);
 
 document.getElementById("checkoutForm").addEventListener("submit", event => {
     event.preventDefault();
     submitOrderRequest(event.currentTarget);
+});
+
+document.getElementById("closeOrderSuccess")?.addEventListener("click", closeOrderSuccessModal);
+document.getElementById("orderSuccessOverlay")?.addEventListener("click", closeOrderSuccessModal);
+document.getElementById("orderSuccessContinue")?.addEventListener("click", closeOrderSuccessModal);
+document.getElementById("orderSuccessGoOrders")?.addEventListener("click", () => {
+    closeOrderSuccessModal();
+    openAccountModal("orders");
 });
 
 const headerEl = document.querySelector(".header");
@@ -2597,7 +2716,11 @@ window.addEventListener("scroll", () => {
     headerEl.classList.toggle("scrolled", scrollTop > 36);
     backToTop.classList.toggle("visible", scrollTop > 600);
     scrollProgress.style.width = `${maxScroll > 0 ? (scrollTop / maxScroll) * 100 : 0}%`;
+    syncStickyHeaderHeight();
 }, { passive: true });
+
+window.addEventListener("resize", syncStickyHeaderHeight, { passive: true });
+syncStickyHeaderHeight();
 
 backToTop.addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
 
@@ -2646,22 +2769,27 @@ function routeFromUrl() {
 window.addEventListener("popstate", routeFromUrl);
 
 document.getElementById("favoriteIcon").textContent = favorites.size ? "♥" : "♡";
-renderCart();
-loadCatalog().then(initializeAccount).catch(error => {
-    console.error("Не удалось загрузить аккаунт", error);
-    showToast("Не удалось инициализировать личный кабинет");
-});
+renderCart(true);
+(async function initApp() {
+    initSupabaseClient();
+    await Promise.allSettled([
+        loadCatalog(),
+        initializeAccount()
+    ]);
+})();
 
 // --- Supabase Account, Saved Data & Order Requests ---
 
 function showAccountMessage(message, type = "") {
     const element = document.getElementById("accountMessage");
+    if (!element) return;
     element.textContent = message;
     element.className = `account-message is-visible${type ? ` is-${type}` : ""}`;
 }
 
 function clearAccountMessage() {
     const element = document.getElementById("accountMessage");
+    if (!element) return;
     element.textContent = "";
     element.className = "account-message";
 }
@@ -2671,38 +2799,106 @@ function queueAccountWrite(write, failureMessage) {
         .then(write)
         .catch(error => {
             console.error(failureMessage, error);
-            showAccountMessage(`${failureMessage}. ${error.message || ""}`.trim(), "error");
+            const msg = `${failureMessage}. ${error.message || ""}`.trim();
+            showAccountMessage(msg, "error");
+            if (!document.getElementById("accountModal")?.classList.contains("open")) {
+                showToast(failureMessage);
+            }
         });
 }
 
-function updateAccountButton() {
+function setAdminLinksVisibility(visible) {
+    const navAdmin = document.getElementById("navAdminLink");
+    const modalAdmin = document.getElementById("accountAdminLink");
+    if (navAdmin) navAdmin.hidden = !visible;
+    if (modalAdmin) modalAdmin.hidden = !visible;
+}
+
+function getEffectiveDisplayName() {
+    if (!accountUser) return "";
+    return (
+        accountProfile.display_name ||
+        accountUser.user_metadata?.full_name ||
+        accountUser.user_metadata?.name ||
+        accountUser.email ||
+        ""
+    );
+}
+
+function getEffectiveAvatarUrl() {
+    if (!accountUser) return "";
+    const url =
+        accountProfile.avatar_url ||
+        accountUser.user_metadata?.avatar_url ||
+        accountUser.user_metadata?.picture ||
+        "";
+    return url.startsWith("https://") ? url : "";
+}
+
+function applyHeaderAndUserbarIdentity() {
     const label = document.getElementById("accountButtonLabel");
     const avatar = document.getElementById("accountButtonAvatar");
     const icon = document.getElementById("accountButtonIcon");
-    const displayName = accountUser && (
-        accountUser.user_metadata?.full_name ||
-        accountUser.user_metadata?.name ||
-        accountUser.email
-    );
-    const avatarUrl = accountUser?.user_metadata?.avatar_url ||
-        accountUser?.user_metadata?.picture ||
-        "";
-    if (accountUser && avatarUrl.startsWith("https://")) {
+    const barAvatar = document.getElementById("profileAvatarBar");
+    const barName = document.getElementById("accountUserbarName");
+    const barEmail = document.getElementById("accountUserbarEmail");
+    const displayName = getEffectiveDisplayName();
+    const avatarUrl = getEffectiveAvatarUrl();
+
+    if (accountUser && avatarUrl) {
         avatar.src = avatarUrl;
         avatar.hidden = false;
+        avatar.onerror = () => {
+            avatar.hidden = true;
+            avatar.removeAttribute("src");
+            icon.hidden = false;
+        };
         icon.hidden = true;
     } else {
         avatar.removeAttribute("src");
         avatar.hidden = true;
-        icon.hidden = Boolean(accountUser);
+        icon.hidden = false;
     }
     label.textContent = accountUser ? (displayName || "Кабинет") : "Войти";
+
+    if (barName) barName.textContent = displayName || "Личный кабинет";
+    if (barEmail) barEmail.textContent = accountUser?.email || "";
+    if (barAvatar) {
+        if (accountUser && avatarUrl) {
+            barAvatar.src = avatarUrl;
+            barAvatar.hidden = false;
+            barAvatar.onerror = () => {
+                barAvatar.hidden = true;
+                barAvatar.removeAttribute("src");
+            };
+        } else {
+            barAvatar.removeAttribute("src");
+            barAvatar.hidden = true;
+        }
+    }
+}
+
+function updateAccountButton() {
+    applyHeaderAndUserbarIdentity();
+}
+
+function switchDashboardTab(tabName = "profile") {
+    activeDashboardTab = tabName;
+    document.querySelectorAll("[data-dash-tab]").forEach(btn => {
+        const active = btn.dataset.dashTab === tabName;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", String(active));
+    });
+    document.querySelectorAll("[data-dash-panel]").forEach(panel => {
+        panel.hidden = panel.dataset.dashPanel !== tabName;
+    });
 }
 
 function setAccountView() {
     const showDashboard = Boolean(accountUser && !accountRecoveryActive);
     document.getElementById("accountAuthView").hidden = showDashboard;
     document.getElementById("accountDashboard").hidden = !showDashboard;
+    setAdminLinksVisibility(showDashboard && isAdminUser);
     document.getElementById("accountTitle").textContent = showDashboard
         ? "Личный кабинет"
         : accountMode === "reset"
@@ -2714,7 +2910,10 @@ function setAccountView() {
                     : "Вход в аккаунт";
 }
 
-function openAccountModal() {
+function openAccountModal(tabName = null) {
+    if (tabName && accountUser) {
+        switchDashboardTab(tabName);
+    }
     document.getElementById("accountOverlay").classList.add("open");
     document.getElementById("accountModal").classList.add("open");
     document.body.classList.add("modal-open");
@@ -2758,10 +2957,19 @@ function setAccountMode(mode) {
 }
 
 function getAccountRedirectUrl() {
-    return `${window.location.origin}${window.location.pathname}`;
+    const config = window.FUELPARTS_SUPABASE_CONFIG || {};
+    const currentUrl = new URL(window.location.href);
+    const isLoopback = ["localhost", "127.0.0.1", "[::1]"].includes(currentUrl.hostname);
+    const configuredUrl = String(config.siteUrl || "").trim().replace(/\/+$/, "");
+
+    if (isLoopback && configuredUrl) {
+        return `${configuredUrl}${currentUrl.pathname === "/" ? "/" : currentUrl.pathname}`;
+    }
+    return `${currentUrl.origin}${currentUrl.pathname}`;
 }
 
 function getAuthErrorMessage(error) {
+    if (!error) return "Не удалось выполнить запрос. Попробуйте ещё раз.";
     if (error.code === "invalid_credentials") return "Неверный email или пароль.";
     if (error.code === "email_not_confirmed") return "Сначала подтвердите email по ссылке из письма.";
     if (error.code === "user_already_exists") return "Аккаунт с таким email уже существует.";
@@ -2772,13 +2980,12 @@ function getAuthErrorMessage(error) {
     return error.message || "Не удалось выполнить запрос. Попробуйте ещё раз.";
 }
 
-async function initializeAccount() {
+function initSupabaseClient() {
+    if (supabaseClient) return supabaseClient;
     const config = window.FUELPARTS_SUPABASE_CONFIG || {};
     if (!window.supabase || !config.url || !config.anonKey) {
-        showAccountMessage("Авторизация пока не настроена. Добавьте Project URL и публичный anon key в supabase-config.js, затем примените SQL-миграцию.", "error");
-        return;
+        return null;
     }
-
     supabaseClient = window.supabase.createClient(config.url, config.anonKey, {
         auth: {
             flowType: "pkce",
@@ -2787,25 +2994,75 @@ async function initializeAccount() {
             detectSessionInUrl: true
         }
     });
+    return supabaseClient;
+}
 
-    supabaseClient.auth.onAuthStateChange((event, session) => {
+function inspectAndCleanOAuthUrl() {
+    try {
+        const url = new URL(window.location.href);
+        const oauthError = url.searchParams.get("error");
+        const oauthErrorDesc = url.searchParams.get("error_description");
+        const hasAuthParams = url.searchParams.has("code") || url.searchParams.has("error") || url.searchParams.has("error_description");
+        if (oauthError || oauthErrorDesc) {
+            openAccountModal();
+            showAccountMessage(getAuthErrorMessage({ code: oauthError, message: oauthErrorDesc }), "error");
+        }
+        if (hasAuthParams) {
+            ["code", "state", "error", "error_code", "error_description"].forEach(k => url.searchParams.delete(k));
+            window.history.replaceState(window.history.state || {}, "", url.toString());
+        }
+    } catch (_) {}
+}
+
+async function checkAdminStatusOnServer() {
+    if (!supabaseClient || !accountUser) {
+        isAdminUser = false;
+        setAdminLinksVisibility(false);
+        return false;
+    }
+    try {
+        const { data, error } = await supabaseClient.rpc("get_my_admin_status");
+        if (error) {
+            isAdminUser = false;
+        } else {
+            isAdminUser = Boolean(data?.is_admin);
+        }
+    } catch (_) {
+        isAdminUser = false;
+    }
+    setAdminLinksVisibility(Boolean(accountUser && isAdminUser));
+    return isAdminUser;
+}
+
+async function initializeAccount() {
+    const client = initSupabaseClient();
+    if (!client) {
+        showAccountMessage("Авторизация пока не настроена. Добавьте Project URL и публичный anon key в supabase-config.js, затем примените SQL-миграцию.", "error");
+        return;
+    }
+
+    let initialHandled = false;
+
+    client.auth.onAuthStateChange((event, session) => {
         const previousUserId = accountUser?.id;
         accountUser = session?.user || null;
         accountRecoveryActive = event === "PASSWORD_RECOVERY";
         updateAccountButton();
         setAccountView();
 
-        if (event === "SIGNED_IN" && accountUser && !accountRecoveryActive) {
+        if (event === "SIGNED_IN" && accountUser && !accountRecoveryActive && initialHandled) {
             showAccountMessage("Вход выполнен.", "success");
         }
 
         if (accountUser && !accountRecoveryActive) {
             const userId = accountUser.id;
-            window.setTimeout(() => {
-                if (accountUser?.id === userId && accountHydrationUserId !== userId) {
-                    loadAccountData(accountUser);
-                }
-            }, 0);
+            if (initialHandled && accountHydrationUserId !== userId) {
+                window.setTimeout(() => {
+                    if (accountUser?.id === userId && accountHydrationUserId !== userId) {
+                        loadAccountData(accountUser);
+                    }
+                }, 0);
+            }
         } else if (!accountUser && previousUserId) {
             clearAccountLocalData();
         }
@@ -2817,7 +3074,9 @@ async function initializeAccount() {
         }
     });
 
-    const { data, error } = await supabaseClient.auth.getSession();
+    const { data, error } = await client.auth.getSession();
+    inspectAndCleanOAuthUrl();
+    initialHandled = true;
     if (error) {
         showAccountMessage(getAuthErrorMessage(error), "error");
         return;
@@ -2825,23 +3084,31 @@ async function initializeAccount() {
     accountUser = data.session?.user || null;
     updateAccountButton();
     setAccountView();
-    if (accountUser) await loadAccountData(accountUser);
+    if (accountUser) {
+        await loadAccountData(accountUser);
+    }
 }
 
 function clearAccountLocalData() {
     accountHydrationVersion++;
     accountHydrating = false;
     accountLoadPendingUser = null;
+    isAdminUser = false;
+    accountProfile = { display_name: "", avatar_url: "", phone: "", default_address: "" };
+    setAdminLinksVisibility(false);
     localStorage.removeItem("fuelpartsAccountOwner");
     localStorage.removeItem("fuelpartsCart");
     localStorage.removeItem("fuelpartsFavorites");
+    try { sessionStorage.removeItem("fuelpartsPendingCheckout"); } catch (_) {}
     accountHydrationUserId = null;
     cart = [];
     favorites = new Set();
     savedVehicles = [];
     accountOrders = [];
-    renderCart();
+    clearCheckoutIdempotencyKey();
+    renderCart(true);
     document.getElementById("favoriteIcon").textContent = "♡";
+    updateAccountButton();
     renderAccountDashboard();
 }
 
@@ -2857,18 +3124,53 @@ function mergeCartItems(remoteItems, guestItems) {
         } else {
             const product = products.find(candidate => candidate.id === id);
             merged.set(id, {
-                ...(product || {}),
-                ...item,
                 id,
-                quantity: Math.min(99, quantity)
+                quantity: Math.min(99, quantity),
+                cachedPrice: product?.price != null ? product.price : (item.price != null ? Number(item.price) : null),
+                name: product?.name || String(item.name || ""),
+                article: product?.article || String(item.article || ""),
+                image: product?.image || sanitizeMediaUrl(item.image || "")
             });
         }
     });
     return [...merged.values()];
 }
 
-async function loadAccountData(user) {
-    if (!supabaseClient) return;
+async function fetchProfileSafely(userId) {
+    const full = await supabaseClient
+        .from("profiles")
+        .select("display_name,avatar_url,phone,default_address")
+        .eq("id", userId)
+        .maybeSingle();
+    if (!full.error) return full;
+    // Graceful fallback if phone/default_address migration isn't applied yet
+    return await supabaseClient
+        .from("profiles")
+        .select("display_name,avatar_url")
+        .eq("id", userId)
+        .maybeSingle();
+}
+
+async function fetchOrdersSafely(userId) {
+    const full = await supabaseClient
+        .from("orders")
+        .select("id,customer_name,phone,address,delivery,payment,payment_status,comment,items,total,status,created_at")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false });
+    if (!full.error) return full;
+    return await supabaseClient
+        .from("orders")
+        .select("id,customer_name,phone,address,delivery,payment,comment,items,total,status,created_at")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false });
+}
+
+let accountHydrationUserId = null;
+let accountHydrationVersion = 0;
+
+async function loadAccountData(user, options = {}) {
+    const { silent = false } = options;
+    if (!supabaseClient || !user) return;
     if (accountHydrating) {
         if (accountUser?.id !== user.id) accountLoadPendingUser = user;
         return;
@@ -2879,12 +3181,15 @@ async function loadAccountData(user) {
     const guestCart = previousOwner ? [] : cart;
     const guestFavorites = previousOwner ? [] : [...favorites];
     try {
-        const results = await Promise.all([
-            supabaseClient.from("profiles").select("display_name,avatar_url").eq("id", user.id).maybeSingle(),
-            supabaseClient.from("saved_carts").select("items").eq("user_id", user.id).maybeSingle(),
-            supabaseClient.from("favorites").select("product_id").eq("user_id", user.id),
-            supabaseClient.from("saved_vehicles").select("id,make,model,year,engine,created_at").eq("user_id", user.id).order("created_at", { ascending: false }),
-            supabaseClient.from("orders").select("id,customer_name,items,total,status,created_at").eq("user_id", user.id).order("created_at", { ascending: false })
+        const [results] = await Promise.all([
+            Promise.all([
+                fetchProfileSafely(user.id),
+                supabaseClient.from("saved_carts").select("items").eq("user_id", user.id).maybeSingle(),
+                supabaseClient.from("favorites").select("product_id").eq("user_id", user.id),
+                supabaseClient.from("saved_vehicles").select("id,make,model,year,engine,created_at").eq("user_id", user.id).order("created_at", { ascending: false }),
+                fetchOrdersSafely(user.id)
+            ]),
+            checkAdminStatusOnServer()
         ]);
         if (loadVersion !== accountHydrationVersion || accountUser?.id !== user.id) return;
         const failed = results.find(result => result.error);
@@ -2898,20 +3203,35 @@ async function loadAccountData(user) {
         favorites = new Set(sameAccount ? remoteFavorites : [...remoteFavorites, ...guestFavorites]);
         savedVehicles = vehiclesResult.data || [];
         accountOrders = ordersResult.data || [];
+        lastAccountSyncAt = Date.now();
         localStorage.setItem("fuelpartsAccountOwner", user.id);
-        localStorage.setItem("fuelpartsCart", JSON.stringify(cart));
-        localStorage.setItem("fuelpartsFavorites", JSON.stringify([...favorites]));
+        try {
+            localStorage.setItem("fuelpartsCart", JSON.stringify(getSlimCartPayload()));
+            localStorage.setItem("fuelpartsFavorites", JSON.stringify([...favorites]));
+        } catch (_) {}
 
         const profile = profileResult.data || {};
+        accountProfile = {
+            display_name: profile.display_name || user.user_metadata?.full_name || user.user_metadata?.name || "",
+            avatar_url: profile.avatar_url || user.user_metadata?.avatar_url || user.user_metadata?.picture || "",
+            phone: profile.phone || "",
+            default_address: profile.default_address || ""
+        };
         document.getElementById("profileEmail").value = user.email || "";
-        document.getElementById("profileName").value = profile.display_name || user.user_metadata?.full_name || user.user_metadata?.name || "";
-        document.getElementById("profileAvatar").value = profile.avatar_url || user.user_metadata?.avatar_url || user.user_metadata?.picture || "";
-        updateProfileAvatar(profile.avatar_url || user.user_metadata?.avatar_url || user.user_metadata?.picture || "");
-        const displayName = profile.display_name || user.user_metadata?.full_name || user.user_metadata?.name || user.email;
-        document.getElementById("accountButtonLabel").textContent = displayName || "Кабинет";
+        document.getElementById("profileName").value = accountProfile.display_name;
+        const profilePhoneEl = document.getElementById("profilePhone");
+        if (profilePhoneEl) profilePhoneEl.value = accountProfile.phone;
+        const profileAddrEl = document.getElementById("profileAddress");
+        if (profileAddrEl) profileAddrEl.value = accountProfile.default_address;
+        document.getElementById("profileAvatar").value = accountProfile.avatar_url;
+        updateProfileAvatar(accountProfile.avatar_url);
+        applyHeaderAndUserbarIdentity();
+
         document.getElementById("favoriteIcon").textContent = favorites.size ? "♥" : "♡";
-        renderCart();
-        renderProducts(getVisibleProducts());
+        renderCart(true);
+        if (!silent && catalogLoaded) {
+            renderProducts(getVisibleProducts());
+        }
         renderAccountDashboard();
         accountHydrationUserId = user.id;
         accountHydrating = false;
@@ -2919,11 +3239,22 @@ async function loadAccountData(user) {
             persistCart();
             persistFavorites();
         }
+
+        // Seamless checkout resume after login / Google OAuth
+        let wantsCheckout = false;
+        try { wantsCheckout = sessionStorage.getItem("fuelpartsPendingCheckout") === "1"; } catch (_) {}
+        if (wantsCheckout && cart.length > 0 && !accountRecoveryActive) {
+            try { sessionStorage.removeItem("fuelpartsPendingCheckout"); } catch (_) {}
+            closeAccountModal();
+            openCheckout();
+        }
     } catch (error) {
         if (loadVersion === accountHydrationVersion && accountUser?.id === user.id) {
             accountHydrationUserId = null;
             console.error("Не удалось загрузить данные аккаунта", error);
-            showAccountMessage(`Не удалось загрузить данные аккаунта. Проверьте применение миграции Supabase. ${error.message || ""}`.trim(), "error");
+            if (!silent) {
+                showAccountMessage(`Не удалось загрузить данные аккаунта. Проверьте применение миграции Supabase. ${error.message || ""}`.trim(), "error");
+            }
         }
     } finally {
         if (loadVersion === accountHydrationVersion) {
@@ -2937,8 +3268,16 @@ async function loadAccountData(user) {
     }
 }
 
-let accountHydrationUserId = null;
-let accountHydrationVersion = 0;
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible" || !supabaseClient || !accountUser || accountHydrating) return;
+    const now = Date.now();
+    if (now - lastAccountSyncAt > 25000) {
+        loadAccountData(accountUser, { silent: true });
+    }
+    if (now - lastCatalogRefreshAt > CATALOG_CACHE_TTL_MS) {
+        loadCatalog({ forceRemote: true, quiet: true });
+    }
+});
 
 function renderAccountDashboard() {
     const vehicles = document.getElementById("savedVehiclesList");
@@ -2960,36 +3299,54 @@ function renderAccountDashboard() {
         if (!product) {
             return `<div class="account-list-item"><div class="account-list-item__info"><strong>Товар ${escapeHtml(id)}</strong><small>Товара сейчас нет в каталоге</small></div><button type="button" data-remove-account-favorite="${escapeHtml(id)}">Убрать</button></div>`;
         }
+        const canOrder = product.stock > 0 && product.price != null && product.price > 0;
         return `<div class="account-list-item">
-            <img class="account-list-item__image" src="${escapeHtml(product.image || "")}" alt="">
+            <img class="account-list-item__image" src="${escapeHtml(sanitizeMediaUrl(product.image) || PRODUCT_FALLBACK_SVG)}" alt="" onerror="window.fuelpartsImgError(this)">
             <div class="account-list-item__info"><strong>${escapeHtml(product.name)}</strong><small>${product.price != null ? formatPrice(product.price) : "Цена уточняется"}</small></div>
-            <button type="button" data-open-favorite="${product.id}">К товару</button>
+            <button type="button" data-cart-favorite="${product.id}" ${canOrder ? "" : "disabled"}>В корзину</button>
+            <button type="button" data-open-favorite="${product.id}">Открыть</button>
             <button type="button" data-remove-account-favorite="${product.id}" aria-label="Убрать из избранного">Убрать</button>
         </div>`;
     }).join("") : `<p class="account-empty">Избранные товары появятся здесь.</p>`;
 
     const statusLabels = {
-        new: "Заявка получена",
+        new: "Новый (заявка получена)",
         processing: "В обработке",
         confirmed: "Подтверждён",
         shipped: "Отправлен",
         completed: "Завершён",
         cancelled: "Отменён"
     };
+    const paymentStatusLabels = {
+        awaiting_confirmation: "Ожидает подтверждения",
+        unpaid: "Не оплачен",
+        pending_payment: "Ожидает оплаты",
+        paid: "Оплачен",
+        refunded: "Возврат"
+    };
     const ordersList = document.getElementById("accountOrdersList");
     ordersList.innerHTML = accountOrders.length ? accountOrders.map(order => {
         const items = Array.isArray(order.items) ? order.items : [];
         const summary = items.map(item => `${item.name} × ${item.quantity}`).join(", ");
-        const date = new Date(order.created_at).toLocaleDateString("ru-RU");
-        return `<div class="account-list-item account-order">
+        const date = new Date(order.created_at).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+        const shortId = String(order.id || "").slice(0, 8).toUpperCase();
+        const payText = order.payment_status ? (paymentStatusLabels[order.payment_status] || order.payment_status) : "Ожидает подтверждения";
+        return `<div class="account-list-item account-order account-order--detailed">
             <div class="account-list-item__info">
-                <strong>Заявка от ${escapeHtml(date)} · ${formatPrice(order.total)}</strong>
+                <div class="account-order__head">
+                    <strong>Заказ №${escapeHtml(shortId)} от ${escapeHtml(date)}</strong>
+                    <span class="account-list-item__status status--${escapeHtml(order.status || "new")}">${escapeHtml(statusLabels[order.status] || "Статус уточняется")}</span>
+                </div>
+                <div class="account-order__meta">
+                    <span>Сумма: <b>${formatPrice(order.total)}</b></span>
+                    ${order.delivery ? `<span>Доставка: ${escapeHtml(order.delivery)}</span>` : ""}
+                    ${order.payment ? `<span>Оплата: ${escapeHtml(order.payment)} (${escapeHtml(payText)})</span>` : ""}
+                </div>
                 <small>${escapeHtml(summary)}</small>
             </div>
-            <span class="account-list-item__status">${escapeHtml(statusLabels[order.status] || "Статус уточняется")}</span>
-            <button type="button" data-repeat-order="${escapeHtml(order.id)}">Повторить</button>
+            <button type="button" data-repeat-order="${escapeHtml(order.id)}">Повторить заказ</button>
         </div>`;
-    }).join("") : `<p class="account-empty">Заявок пока нет. Здесь появятся только реально отправленные заявки.</p>`;
+    }).join("") : `<p class="account-empty">Заказов пока нет. Здесь появятся только реально оформленные заказы.</p>`;
 }
 
 function updateProfileAvatar(url) {
@@ -3001,61 +3358,128 @@ function updateProfileAvatar(url) {
     }
     preview.src = url;
     preview.hidden = false;
+    preview.onerror = () => {
+        preview.removeAttribute("src");
+        preview.hidden = true;
+    };
 }
 
 async function submitOrderRequest(form) {
+    if (checkoutSubmitting) return;
     if (!accountUser || !supabaseClient) {
-        showAccountMessage("Войдите в аккаунт, чтобы отправить заявку.", "error");
+        try { sessionStorage.setItem("fuelpartsPendingCheckout", "1"); } catch (_) {}
+        showAccountMessage("Войдите в аккаунт, чтобы оформить заказ.", "error");
         closeCheckout();
         openAccountModal();
         return;
     }
-    const button = form.querySelector('button[type="submit"]');
-    button.disabled = true;
+    if (!cart.length) {
+        showCheckoutError("Корзина пуста. Добавьте товары перед оформлением.");
+        return;
+    }
+
+    const resolvedItems = cart.map(resolveCartEntry);
+    const issue = resolvedItems.find(item => !item.available);
+    if (issue) {
+        showCheckoutError(`Проверьте корзину: ${issue.name} — ${issue.issueReason}`);
+        return;
+    }
+
+    const formData = new FormData(form);
+    const customerName = String(formData.get("name") || "").trim();
+    const phone = String(formData.get("phone") || "").trim();
+    const delivery = String(formData.get("delivery") || "").trim();
+    let address = String(formData.get("address") || "").trim();
+    const payment = String(formData.get("payment") || "").trim();
+    const comment = String(formData.get("comment") || "").trim();
+
+    if (customerName.length < 2 || customerName.length > 80) {
+        showCheckoutError("Укажите корректное имя (минимум 2 символа).");
+        document.getElementById("checkoutName")?.focus();
+        return;
+    }
+    if (!isValidPhone(phone)) {
+        showCheckoutError("Укажите корректный номер телефона (минимум 10 цифр, например +7 700 123 45 67).");
+        document.getElementById("checkoutPhone")?.focus();
+        return;
+    }
+    if (delivery !== "Самовывоз" && address.length < 4) {
+        showCheckoutError("Укажите адрес доставки (город, улица, дом).");
+        document.getElementById("checkoutAddress")?.focus();
+        return;
+    }
+    if (delivery === "Самовывоз" && !address) {
+        address = "Самовывоз — г. Алматы";
+    }
+
+    showCheckoutError("");
+    const button = document.getElementById("checkoutSubmitBtn") || form.querySelector('button[type="submit"]');
+    checkoutSubmitting = true;
+    if (button) button.disabled = true;
+
     try {
-        const formData = new FormData(form);
-        const items = cart.map(item => ({
+        await accountWriteQueue;
+        const idempotencyKey = getCheckoutIdempotencyKey();
+        const rpcItems = resolvedItems.map(item => ({
             product_id: Number(item.id),
-            name: String(item.name || "").slice(0, 250),
-            article: String(item.article || "").slice(0, 100),
-            quantity: Number(item.quantity),
-            unit_price: Number(item.price) || 0
+            quantity: Number(item.quantity)
         }));
-        const total = Math.round(items.reduce((sum, item) => sum + item.unit_price * item.quantity, 0) * 100) / 100;
+        const expectedTotal = Math.round(resolvedItems.reduce((sum, item) => sum + (Number(item.price) || 0) * item.quantity, 0) * 100) / 100;
+
         const { data, error } = await supabaseClient.rpc("create_order_request", {
-            p_customer_name: String(formData.get("name") || "").trim(),
-            p_phone: String(formData.get("phone") || "").trim(),
-            p_address: String(formData.get("address") || "").trim(),
-            p_delivery: String(formData.get("delivery") || ""),
-            p_payment: String(formData.get("payment") || ""),
-            p_comment: String(formData.get("comment") || "").trim(),
-            p_items: items,
-            p_total: total
+            p_customer_name: customerName,
+            p_phone: phone,
+            p_address: address,
+            p_delivery: delivery,
+            p_payment: payment,
+            p_comment: comment,
+            p_items: rpcItems,
+            p_expected_total: expectedTotal,
+            p_idempotency_key: idempotencyKey
         });
         if (error) throw error;
 
+        const orderResult = typeof data === "object" && data !== null
+            ? data
+            : { order_id: data, total: expectedTotal, status: "new", payment_status: "awaiting_confirmation", items: resolvedItems };
+
         cart = [];
-        renderCart();
+        clearCheckoutIdempotencyKey();
+        try { localStorage.setItem("fuelpartsCart", "[]"); } catch (_) {}
+        renderCart(true);
         form.reset();
         closeCheckout();
-        await loadAccountData(accountUser);
-        openAccountModal();
-        showAccountMessage(`Заявка ${data ? `№${String(data).slice(0, 8)}` : ""} отправлена. Наличие и итоговую стоимость подтвердит менеджер.`, "success");
+        await Promise.allSettled([
+            loadAccountData(accountUser, { silent: true }),
+            loadCatalog({ forceRemote: true, quiet: true })
+        ]);
+        openOrderSuccessModal(orderResult);
     } catch (error) {
-        console.error("Не удалось отправить заявку", error);
-        showToast("Не удалось отправить заявку. Проверьте подключение и повторите попытку.");
-        openAccountModal();
-        showAccountMessage(`Заявка не отправлена. ${error.message || "Проверьте соединение и настройки Supabase."}`, "error");
+        console.error("Не удалось оформить заказ", error);
+        const message = String(error?.message || "");
+        if (/изменилась|отсутствует|не найден|недостаточно|снят/i.test(message)) {
+            await loadCatalog({ forceRemote: true, quiet: true });
+            renderCart(true);
+            const updatedTotal = cart.map(resolveCartEntry).reduce((s, i) => s + (i.price || 0) * i.quantity, 0);
+            document.getElementById("checkoutTotal").textContent = formatPrice(updatedTotal);
+        }
+        showCheckoutError(message || "Не удалось оформить заказ. Проверьте соединение и повторите попытку.");
+        showToast("Ошибка оформления заказа");
     } finally {
-        button.disabled = false;
+        checkoutSubmitting = false;
+        if (button) button.disabled = false;
     }
 }
 
-document.getElementById("accountButton").addEventListener("click", openAccountModal);
+document.getElementById("accountButton").addEventListener("click", () => openAccountModal());
 document.getElementById("closeAccount").addEventListener("click", closeAccountModal);
 document.getElementById("accountOverlay").addEventListener("click", closeAccountModal);
 document.getElementById("accountLoginTab").addEventListener("click", () => setAccountMode("login"));
 document.getElementById("accountSignupTab").addEventListener("click", () => setAccountMode("signup"));
+
+document.querySelectorAll("[data-dash-tab]").forEach(btn => {
+    btn.addEventListener("click", () => switchDashboardTab(btn.dataset.dashTab));
+});
 
 document.getElementById("toggleAccountPassword").addEventListener("click", event => {
     const password = document.getElementById("accountPassword");
@@ -3081,7 +3505,6 @@ document.getElementById("accountForm").addEventListener("submit", async event =>
         showAccountMessage("Supabase не настроен. Заполните supabase-config.js и примените SQL-миграцию.", "error");
         return;
     }
-    const form = event.currentTarget;
     const button = document.getElementById("accountSubmit");
     button.disabled = true;
     clearAccountMessage();
@@ -3149,19 +3572,31 @@ document.getElementById("profileForm").addEventListener("submit", async event =>
     event.preventDefault();
     if (!accountUser || !supabaseClient) return;
     const name = document.getElementById("profileName").value.trim();
+    const phone = (document.getElementById("profilePhone")?.value || "").trim();
+    const defaultAddress = (document.getElementById("profileAddress")?.value || "").trim();
     const avatar = document.getElementById("profileAvatar").value.trim() || null;
     if (avatar && !avatar.startsWith("https://")) {
         showAccountMessage("Ссылка на фотографию должна начинаться с https://.", "error");
         return;
     }
+    if (phone && !isValidPhone(phone)) {
+        showAccountMessage("Введите корректный телефон (не менее 10 цифр) или оставьте поле пустым.", "error");
+        return;
+    }
     try {
-        const { error } = await supabaseClient.from("profiles")
-            .update({ display_name: name, avatar_url: avatar })
-            .eq("id", accountUser.id);
+        let { error } = await supabaseClient.from("profiles")
+            .upsert(
+                { id: accountUser.id, display_name: name, avatar_url: avatar, phone, default_address: defaultAddress },
+                { onConflict: "id" }
+            );
+        if (error && /phone|default_address/i.test(error.message || "")) {
+            ({ error } = await supabaseClient.from("profiles")
+                .upsert({ id: accountUser.id, display_name: name, avatar_url: avatar }, { onConflict: "id" }));
+        }
         if (error) throw error;
-        if (accountUser.user_metadata) accountUser.user_metadata.full_name = name;
+        accountProfile = { display_name: name, avatar_url: avatar || "", phone, default_address: defaultAddress };
         updateProfileAvatar(avatar || "");
-        document.getElementById("accountButtonLabel").textContent = name || accountUser.email || "Кабинет";
+        applyHeaderAndUserbarIdentity();
         showAccountMessage("Профиль сохранён.", "success");
     } catch (error) {
         showAccountMessage(`Не удалось сохранить профиль. ${error.message || ""}`.trim(), "error");
@@ -3237,6 +3672,12 @@ document.getElementById("savedVehiclesList").addEventListener("click", async eve
 });
 
 document.getElementById("accountFavoritesList").addEventListener("click", event => {
+    const cartFavButton = event.target.closest("[data-cart-favorite]");
+    if (cartFavButton) {
+        const ok = addToCart(Number(cartFavButton.dataset.cartFavorite), 1, true);
+        if (ok) closeAccountModal();
+        return;
+    }
     const removeButton = event.target.closest("[data-remove-account-favorite]");
     if (removeButton) {
         favorites.delete(Number(removeButton.dataset.removeAccountFavorite));
@@ -3258,28 +3699,48 @@ document.getElementById("accountOrdersList").addEventListener("click", event => 
     if (!repeatButton) return;
     const order = accountOrders.find(item => item.id === repeatButton.dataset.repeatOrder);
     if (!order || !Array.isArray(order.items)) return;
+    let addedCount = 0;
+    let skippedNames = [];
     order.items.forEach(savedItem => {
         const id = Number(savedItem.product_id);
         const quantity = Number(savedItem.quantity);
         if (!Number.isSafeInteger(id) || !Number.isInteger(quantity) || quantity < 1) return;
         const product = products.find(item => item.id === id);
-        const item = product
-            ? { ...product, price: Number(savedItem.unit_price), quantity }
-            : {
-                id,
-                name: savedItem.name,
-                article: savedItem.article,
-                price: Number(savedItem.unit_price),
-                image: "",
-                quantity
-            };
+        if (!product || product.isActive === false || product.stock <= 0 || product.price == null || product.price <= 0) {
+            skippedNames.push(savedItem.name || `ID ${id}`);
+            return;
+        }
+        const maxQty = product.trackStock ? Math.min(99, product.stock) : 99;
         const existing = cart.find(cartItem => cartItem.id === id);
-        if (existing) existing.quantity = Math.min(99, existing.quantity + quantity);
-        else cart.push(item);
+        const nextQty = Math.min(maxQty, (existing ? existing.quantity : 0) + quantity);
+        if (existing) {
+            existing.quantity = nextQty;
+            existing.cachedPrice = product.price;
+            existing.name = product.name;
+            existing.image = product.image || "";
+        } else {
+            cart.push({
+                id: product.id,
+                quantity: Math.min(maxQty, quantity),
+                cachedPrice: product.price,
+                name: product.name,
+                article: product.article || "",
+                image: product.image || ""
+            });
+        }
+        addedCount++;
     });
-    renderCart();
-    closeAccountModal();
-    openCart();
+    if (addedCount > 0) {
+        clearCheckoutIdempotencyKey();
+        renderCart();
+        closeAccountModal();
+        openCart();
+        if (skippedNames.length) {
+            showToast(`Добавлены доступные товары. Нет в наличии: ${skippedNames.length}`);
+        }
+    } else {
+        showToast("Товары из этого заказа сейчас отсутствуют в наличии");
+    }
 });
 
 document.getElementById("accountSignOut").addEventListener("click", async () => {
