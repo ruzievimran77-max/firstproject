@@ -895,6 +895,7 @@ button, a { -webkit-tap-highlight-color: transparent; }
 
 /* --- Supabase Account --- */
 .icon-action--account > span { font-size:24px; }
+.account-header-avatar { width:24px; height:24px; border-radius:50%; object-fit:cover; border:1px solid #dfe3e6; }
 .account-overlay { position:fixed; inset:0; z-index:91; background:rgba(18,22,25,.55); opacity:0; visibility:hidden; transition:.25s; }
 .account-overlay.open { opacity:1; visibility:visible; }
 .account-modal { position:fixed; z-index:95; left:50%; top:50%; width:min(660px, calc(100% - 28px)); max-height:calc(100vh - 28px); max-height:calc(100dvh - 28px); display:flex; flex-direction:column; background:#fff; border-radius:8px; transform:translate(-50%,-48%) scale(.98); opacity:0; visibility:hidden; transition:.25s; box-shadow:0 24px 64px rgba(18,22,25,.25); overflow:hidden; }

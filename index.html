@@ -52,7 +52,11 @@
             </div>
             <div class="header__actions">
                 <button class="icon-action" id="favoriteButton" type="button" aria-label="Избранное"><span id="favoriteIcon">♡</span><small>Избранное</small></button>
-                <button class="icon-action icon-action--account" id="accountButton" type="button" aria-label="Личный кабинет"><span aria-hidden="true">♙</span><small id="accountButtonLabel">Войти</small></button>
+                <button class="icon-action icon-action--account" id="accountButton" type="button" aria-label="Личный кабинет">
+                    <img id="accountButtonAvatar" class="account-header-avatar" alt="" hidden>
+                    <span id="accountButtonIcon" aria-hidden="true">♙</span>
+                    <small id="accountButtonLabel">Войти</small>
+                </button>
                 <button class="icon-action icon-action--cart" id="cartButton" type="button" aria-label="Корзина">
                     <svg class="cart-icon" width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                         <path d="M3 4h2l2.4 10.2a2 2 0 0 0 2 1.6h7.7a2 2 0 0 0 2-1.6L20.5 8H6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>

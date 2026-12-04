@@ -2677,11 +2677,25 @@ function queueAccountWrite(write, failureMessage) {
 
 function updateAccountButton() {
     const label = document.getElementById("accountButtonLabel");
+    const avatar = document.getElementById("accountButtonAvatar");
+    const icon = document.getElementById("accountButtonIcon");
     const displayName = accountUser && (
         accountUser.user_metadata?.full_name ||
         accountUser.user_metadata?.name ||
         accountUser.email
     );
+    const avatarUrl = accountUser?.user_metadata?.avatar_url ||
+        accountUser?.user_metadata?.picture ||
+        "";
+    if (accountUser && avatarUrl.startsWith("https://")) {
+        avatar.src = avatarUrl;
+        avatar.hidden = false;
+        icon.hidden = true;
+    } else {
+        avatar.removeAttribute("src");
+        avatar.hidden = true;
+        icon.hidden = Boolean(accountUser);
+    }
     label.textContent = accountUser ? (displayName || "Кабинет") : "Войти";
 }
 
@@ -2752,6 +2766,9 @@ function getAuthErrorMessage(error) {
     if (error.code === "email_not_confirmed") return "Сначала подтвердите email по ссылке из письма.";
     if (error.code === "user_already_exists") return "Аккаунт с таким email уже существует.";
     if (error.code === "weak_password") return "Пароль слишком простой. Используйте не менее 8 символов.";
+    if (error.code === "access_denied") return "Вход через Google был отменён или отклонён.";
+    if (error.code === "provider_disabled") return "Google авторизация не включена в настройках Supabase.";
+    if (error.code === "bad_oauth_state") return "Не удалось подтвердить OAuth-сессию. Повторите вход через Google.";
     return error.message || "Не удалось выполнить запрос. Попробуйте ещё раз.";
 }
 
@@ -2777,6 +2794,10 @@ async function initializeAccount() {
         accountRecoveryActive = event === "PASSWORD_RECOVERY";
         updateAccountButton();
         setAccountView();
+
+        if (event === "SIGNED_IN" && accountUser && !accountRecoveryActive) {
+            showAccountMessage("Вход выполнен.", "success");
+        }
 
         if (accountUser && !accountRecoveryActive) {
             const userId = accountUser.id;
