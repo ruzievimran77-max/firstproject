@@ -1217,3 +1217,793 @@ button, a { -webkit-tap-highlight-color: transparent; }
     .account-inline-form { grid-template-columns:1fr; }
     .account-inline-form input:nth-child(4),.account-inline-form .account-submit { grid-column:auto; }
 }
+
+/* --- Cross-device layout hardening --- */
+html,
+body,
+#catalogMain,
+.product-page {
+    max-width: 100%;
+}
+
+img,
+svg,
+video,
+canvas {
+    max-width: 100%;
+}
+
+main,
+section,
+article,
+.container,
+.hero,
+.vehicle-picker,
+.catalog-filters-panel,
+.account-modal,
+.cart-panel,
+.checkout-modal,
+.product-modal,
+.confirm-modal,
+.order-success-modal,
+.admin-modal,
+.admin-gate__card {
+    min-width: 0;
+}
+
+h1,
+h2,
+h3,
+h4,
+p,
+a,
+button,
+label,
+strong,
+small,
+span {
+    overflow-wrap: anywhere;
+}
+
+.main-nav,
+.main-nav__inner,
+.filters,
+.catalog-filters-panel,
+.vehicle-picker,
+.account-modal__body,
+.account-dash-tabs,
+.admin-nav,
+.admin-modal__body,
+.cart-panel__body,
+.checkout-modal {
+    overflow-x: clip;
+}
+
+@media (max-width:1024px) {
+    .container {
+        width: min(1280px, calc(100% - 32px));
+    }
+
+    .hero__content {
+        width: 58%;
+    }
+
+    .similar-products .products {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .footer__inner {
+        grid-template-columns: minmax(0, 1fr) 160px 180px;
+    }
+}
+
+@media (max-width:768px) {
+    .container {
+        width: calc(100% - 28px);
+    }
+
+    .header {
+        height: auto;
+    }
+
+    .header__inner {
+        min-height: 68px;
+    }
+
+    .logo {
+        flex-shrink: 0;
+    }
+
+    .search-wrap {
+        order: 3;
+        flex: 1 0 100%;
+    }
+
+    .search {
+        height: 46px;
+    }
+
+    .hero {
+        min-height: 320px;
+    }
+
+    .hero__content {
+        width: 70%;
+    }
+
+    .products,
+    .similar-products .products {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .catalog-filters-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .vehicle-picker__steps {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .picker-step--actions {
+        grid-column: 1 / -1;
+    }
+
+    .product-detail {
+        grid-template-columns: 1fr;
+    }
+
+    .product-detail__main-image {
+        height: clamp(280px, 70vw, 460px);
+    }
+
+    .contacts__grid,
+    .footer__inner {
+        grid-template-columns: 1fr;
+    }
+
+    .contacts__actions {
+        width: 100%;
+    }
+
+    .account-modal,
+    .checkout-modal,
+    .product-modal,
+    .confirm-modal,
+    .order-success-modal,
+    .admin-modal,
+    .cart-panel {
+        max-height: calc(100dvh - max(12px, env(safe-area-inset-top)) - max(12px, env(safe-area-inset-bottom)));
+    }
+
+    .account-modal,
+    .checkout-modal,
+    .product-modal,
+    .confirm-modal,
+    .order-success-modal,
+    .admin-modal {
+        margin-top: env(safe-area-inset-top);
+        margin-bottom: env(safe-area-inset-bottom);
+    }
+
+    .back-to-top,
+    .toast {
+        bottom: calc(16px + env(safe-area-inset-bottom));
+    }
+
+    .cart-panel__footer {
+        padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    }
+}
+
+@media (max-width:700px) {
+    body {
+        padding-top: env(safe-area-inset-top);
+        padding-bottom: env(safe-area-inset-bottom);
+    }
+
+    .topbar {
+        padding-left: env(safe-area-inset-left);
+        padding-right: env(safe-area-inset-right);
+    }
+
+    .header__inner,
+    .main-nav__inner,
+    .footer__inner,
+    .container {
+        padding-left: env(safe-area-inset-left);
+        padding-right: env(safe-area-inset-right);
+    }
+
+    .header__inner {
+        min-height: 96px;
+    }
+
+    .header.scrolled {
+        height: auto;
+    }
+
+    .icon-action {
+        min-width: 44px;
+        min-height: 44px;
+        width: 44px;
+        height: 44px;
+    }
+
+    .icon-action--account {
+        width: 44px;
+    }
+
+    .main-nav {
+        position: sticky;
+        top: var(--header-h, 96px);
+        height: auto;
+    }
+
+    .main-nav__inner {
+        min-width: 0;
+    }
+
+    .search {
+        height: 44px;
+    }
+
+    .search button[type="submit"] {
+        width: 48px;
+        flex-basis: 48px;
+    }
+
+    .search input {
+        padding: 0 10px;
+    }
+
+    .search-suggestions {
+        left: -12px;
+        right: -12px;
+    }
+
+    .hero {
+        min-height: 300px;
+    }
+
+    .hero__cta-row {
+        width: 100%;
+        display: grid;
+        grid-template-columns: 1fr;
+    }
+
+    .hero__button {
+        width: 100%;
+        max-width: 190px;
+        min-height: 44px;
+    }
+
+    .advantages__grid {
+        align-items: stretch;
+    }
+
+    .advantages article {
+        min-height: 74px;
+    }
+
+    .filters {
+        gap: 6px;
+        margin-right: -14px;
+        padding-right: 14px;
+    }
+
+    .filter {
+        min-height: 44px;
+        height: 44px;
+    }
+
+    .catalog-toolbar__meta {
+        min-width: 0;
+    }
+
+    .vehicle-filter,
+    .price-filter {
+        min-width: 0;
+    }
+
+    .vehicle-picker__quick button {
+        min-height: 44px;
+        border-radius: 22px;
+    }
+
+    .picker-step select,
+    .filter-field select,
+    .filter-field input,
+    .catalog-toolbar select,
+    .vehicle-filter input,
+    .price-filter input {
+        min-height: 46px;
+    }
+
+    .admin-btn-primary,
+    .admin-btn-secondary,
+    .admin-btn-danger,
+    .account-submit,
+    .account-google,
+    .account-logout,
+    .compat-vin-btn,
+    .compat-toggle-btn,
+    .compat-edit-btn,
+    .pagination button {
+        min-height: 44px;
+    }
+
+    .account-google,
+    .account-submit {
+        height: 48px;
+    }
+
+    .account-modal__header {
+        min-height: 64px;
+    }
+
+    .account-modal__close,
+    .checkout-modal__close,
+    .product-modal__close,
+    .admin-modal__close {
+        width: 44px;
+        height: 44px;
+    }
+
+    .account-tabs,
+    .account-dash-tabs,
+    .main-nav,
+    .admin-nav,
+    .filters {
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .account-inline-form {
+        grid-template-columns: 1fr 1fr;
+    }
+
+    .account-inline-form input,
+    .account-inline-form .account-submit {
+        min-height: 46px;
+    }
+
+    .cart-item {
+        grid-template-columns: 64px minmax(0, 1fr) 36px;
+    }
+
+    .cart-item__thumb {
+        width: 64px;
+        height: 64px;
+    }
+
+    .cart-item__qty {
+        grid-template-columns: 40px 38px 40px;
+        height: 40px;
+    }
+
+    .cart-item__remove {
+        width: 44px;
+        height: 44px;
+    }
+
+    .product-detail__thumbs {
+        overflow-x: auto;
+        padding-bottom: 4px;
+    }
+
+    .product-detail__thumb {
+        flex: 0 0 72px;
+    }
+
+    .service-grid,
+    .contacts__grid,
+    .footer__inner {
+        grid-template-columns: 1fr;
+    }
+
+    .contacts__actions a {
+        min-height: 48px;
+    }
+
+    .admin-topbar__inner,
+    .admin-topbar__meta,
+    .admin-record-card,
+    .admin-record-card__side,
+    .admin-head-actions {
+        width: 100%;
+    }
+
+    .admin-topbar__meta,
+    .admin-record-card__side,
+    .admin-head-actions {
+        display: grid;
+        grid-template-columns: 1fr;
+    }
+
+    .admin-topbar__meta > *,
+    .admin-record-card__side > *,
+    .admin-head-actions > * {
+        width: 100%;
+    }
+
+    .admin-nav__inner {
+        width: 100%;
+        min-width: 0;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 6px;
+    }
+
+    .admin-nav__tab {
+        height: 44px;
+        width: 100%;
+    }
+
+    .admin-toolbar input,
+    .admin-toolbar select,
+    .admin-bulk-controls input,
+    .admin-bulk-controls select {
+        flex: 1 1 100%;
+        min-width: 0;
+        width: 100%;
+    }
+
+    .admin-record-card__main {
+        min-width: 0;
+        width: 100%;
+    }
+
+    .admin-product-quick {
+        width: 100%;
+    }
+
+    .admin-product-quick label,
+    .admin-product-quick input {
+        width: 100%;
+    }
+}
+
+@media (max-width:430px) {
+    .container {
+        width: calc(100% - 24px);
+    }
+
+    .header__inner {
+        min-height: 98px;
+    }
+
+    .hero {
+        min-height: 288px;
+    }
+
+    .hero__content {
+        width: 68%;
+    }
+
+    .hero h1 {
+        font-size: clamp(26px, 8.2vw, 34px);
+    }
+
+    .hero__text {
+        max-width: 190px;
+    }
+
+    .hero__button {
+        max-width: 172px;
+    }
+
+    .advantages article {
+        min-height: 82px;
+    }
+
+    .vehicle-picker__steps,
+    .catalog-filters-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .filter-field span {
+        min-height: 0;
+    }
+
+    .catalog-toolbar {
+        gap: 8px;
+    }
+
+    .catalog-toolbar__controls {
+        display: grid;
+        grid-template-columns: 1fr;
+    }
+
+    .vehicle-filter,
+    .price-filter,
+    .catalog-toolbar select,
+    .catalog-reset {
+        width: 100%;
+    }
+
+    .price-filter input {
+        width: calc(50% - 14px);
+    }
+
+    .products,
+    .similar-products .products {
+        grid-template-columns: 1fr;
+        gap: 12px;
+    }
+
+    .product {
+        grid-template-rows: 220px auto;
+    }
+
+    .product__image {
+        height: 220px;
+    }
+
+    .product__bottom {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    }
+
+    .product__details {
+        min-height: 44px;
+    }
+
+    .account-modal,
+    .checkout-modal,
+    .product-modal,
+    .confirm-modal,
+    .order-success-modal,
+    .admin-modal {
+        width: calc(100% - 16px);
+        max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    }
+
+    .account-modal__header,
+    .account-modal__body,
+    .checkout-modal,
+    .product-modal,
+    .admin-modal__header,
+    .admin-modal__body,
+    .order-success-modal {
+        padding-left: 14px;
+        padding-right: 14px;
+    }
+
+    .account-inline-form,
+    .confirm-modal__actions,
+    .order-success-modal__actions,
+    .product-detail__actions,
+    .product-modal__bottom {
+        grid-template-columns: 1fr;
+    }
+
+    .account-inline-form input:nth-child(4),
+    .account-inline-form .account-submit {
+        grid-column: auto;
+    }
+
+    .account-userbar,
+    .account-section__heading,
+    .compatibility-block__head,
+    .compat-item__main,
+    .admin-order-status-bar {
+        align-items: stretch;
+    }
+
+    .account-userbar__actions {
+        width: 100%;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+    }
+
+    .account-userbar__actions > * {
+        width: 100%;
+        justify-content: center;
+    }
+
+    .compat-actions,
+    .compat-vin-btn,
+    .compat-edit-btn,
+    .admin-form-actions,
+    .admin-import-controls,
+    .admin-export-actions,
+    .active-vehicle-banner__actions {
+        width: 100%;
+    }
+
+    .compat-vin-btn,
+    .compat-edit-btn,
+    .admin-form-actions > *,
+    .admin-import-controls > *,
+    .admin-export-actions > * {
+        width: 100%;
+        justify-content: center;
+    }
+
+    .cart-item {
+        grid-template-columns: 58px minmax(0, 1fr) 44px;
+        gap: 8px;
+    }
+
+    .cart-item__thumb {
+        width: 58px;
+        height: 58px;
+    }
+
+    .product-modal__grid {
+        grid-template-columns: 1fr;
+    }
+
+    .product-modal__image {
+        min-height: 220px;
+    }
+
+    .product-modal__bottom {
+        display: grid;
+        grid-template-columns: 1fr 48px;
+    }
+
+    .product-modal__price {
+        grid-column: 1 / -1;
+    }
+
+    .admin-status-grid,
+    .admin-kpi-grid,
+    .admin-order-detail-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .admin-order-status-bar select {
+        width: 100%;
+        min-width: 0;
+    }
+
+    .admin-compat-row {
+        grid-template-columns: 1fr;
+    }
+
+    .admin-remove-row {
+        width: 44px;
+        height: 44px;
+    }
+
+    .back-to-top {
+        right: 12px;
+        width: 44px;
+        height: 44px;
+    }
+
+    .toast {
+        width: calc(100% - 24px);
+        text-align: center;
+    }
+}
+
+@media (max-width:360px) {
+    .container {
+        width: calc(100% - 20px);
+    }
+
+    .topbar__inner {
+        min-height: 28px;
+    }
+
+    .topbar__item {
+        display: none;
+    }
+
+    .topbar__inner {
+        justify-content: flex-end;
+    }
+
+    .header__inner {
+        min-height: 94px;
+    }
+
+    .logo__mark {
+        width: 32px;
+        height: 32px;
+    }
+
+    .icon-action,
+    .icon-action--account {
+        width: 40px;
+        min-width: 40px;
+    }
+
+    .header__actions {
+        gap: 0;
+    }
+
+    .hero {
+        min-height: 272px;
+    }
+
+    .hero__content {
+        width: 64%;
+    }
+
+    .hero h1 {
+        font-size: 25px;
+    }
+
+    .hero__text {
+        max-width: 168px;
+        font-size: 10.5px;
+    }
+
+    .hero__button {
+        max-width: 158px;
+        padding-left: 12px;
+        padding-right: 12px;
+        font-size: 10.5px;
+    }
+
+    .hero__visual {
+        right: -46px;
+    }
+
+    .main-nav__inner {
+        gap: 4px;
+    }
+
+    .main-nav a {
+        min-height: 44px;
+        font-size: 10.5px;
+    }
+
+    .advantages h3 {
+        font-size: 9.5px;
+    }
+
+    .advantages p {
+        font-size: 8.5px;
+    }
+
+    .advantage-icon {
+        width: 30px;
+        height: 30px;
+        flex-basis: 30px;
+    }
+
+    .product__info {
+        padding-left: 10px;
+        padding-right: 10px;
+    }
+
+    .product__price {
+        font-size: 16px;
+    }
+
+    .product__bottom {
+        grid-template-columns: 0.8fr 1.2fr;
+    }
+
+    .account-modal__header h2,
+    .account-modal__header h2 {
+        font-size: 20px;
+    }
+
+    .account-tabs {
+        gap: 0;
+    }
+
+    .account-tab {
+        padding: 0 6px;
+    }
+
+    .account-password input {
+        padding-right: 72px;
+    }
+
+    .cart-item {
+        grid-template-columns: 52px minmax(0, 1fr) 40px;
+    }
+
+    .cart-item__thumb {
+        width: 52px;
+        height: 52px;
+    }
+
+    .cart-item__qty {
+        grid-template-columns: 36px 32px 36px;
+    }
+}
